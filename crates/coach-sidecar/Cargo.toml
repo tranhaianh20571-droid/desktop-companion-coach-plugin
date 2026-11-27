@@ -1,0 +1,12 @@
+[package]
+name = "coach-sidecar"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+coach-core = { path = "../coach-core" }
+axum = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync"] }

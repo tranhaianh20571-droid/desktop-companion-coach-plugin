@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/coach-core"]
+members = ["crates/coach-core", "crates/coach-sidecar"]
 resolver = "2"
 
 [profile.release]
