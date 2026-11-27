@@ -1,3 +1,5 @@
+pub mod db;
+pub mod insights;
 pub mod settings;
 pub mod templates;
 
