@@ -28,6 +28,8 @@ export async function sidecar<T>(endpointId: string, params: unknown = {}): Prom
   try {
     return await rpc<T>('sidecar.call', { endpointId, params })
   } catch (error) {
-    throw new Error(errorCode(error))
+    // The host delivers error codes as strings, and the migrated views branch on
+    // the bare code; wrapping them in Error would collapse every message.
+    throw errorCode(error)
   }
 }

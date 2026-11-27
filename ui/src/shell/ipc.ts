@@ -30,8 +30,8 @@ async function waitForJob(jobId: string): Promise<AiResult> {
   for (;;) {
     const status = await sidecar<JobStatus>('job.status', { jobId })
     if (status.stage === 'done') return sidecar<AiResult>('job.result', { jobId })
-    if (status.stage === 'failed') throw new Error(status.error ?? 'bad_response')
-    if (status.stage === 'cancelled') throw new Error('cancelled')
+    if (status.stage === 'failed') throw status.error ?? 'bad_response'
+    if (status.stage === 'cancelled') throw 'cancelled'
     await new Promise((resolve) => setTimeout(resolve, POLL_MS))
   }
 }
