@@ -1,0 +1,8 @@
+[workspace]
+members = ["crates/coach-core"]
+resolver = "2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

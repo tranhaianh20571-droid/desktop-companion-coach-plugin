@@ -1,0 +1,6 @@
+target/
+dist/
+ui/node_modules/
+ui/dist/
+*.zip
+*.log

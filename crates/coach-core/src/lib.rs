@@ -1,0 +1,4 @@
+pub mod settings;
+pub mod templates;
+
+pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
