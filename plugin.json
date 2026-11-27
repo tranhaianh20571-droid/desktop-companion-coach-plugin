@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "com.desktopcompanion.coach",
   "name": "AI 协作复盘",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "engines": {
     "pet": ">=0.1.0, <0.2.0",
     "api": 1
@@ -63,7 +63,7 @@
     },
     "lifecycle": "window",
     "limits": {
-      "maxInFlight": 2
+      "maxInFlight": 4
     },
     "endpoints": [
       { "id": "health", "method": "GET", "path": "/health", "timeoutMs": 5000, "maxBytes": 65536 },
