@@ -390,10 +390,10 @@ async fn job_cancel(
     if !authorized(&app, &headers) {
         return fail("token_invalid", StatusCode::UNAUTHORIZED);
     }
-    if app.jobs.cancel(&body.job_id) {
-        Json(json!({ "ok": true })).into_response()
-    } else {
-        fail("job_unknown", StatusCode::NOT_FOUND)
+    match app.jobs.cancel(&body.job_id) {
+        jobs::CancelOutcome::Cancelled => Json(json!({ "ok": true })).into_response(),
+        jobs::CancelOutcome::Finished => fail("job_finished", StatusCode::CONFLICT),
+        jobs::CancelOutcome::Unknown => fail("job_unknown", StatusCode::NOT_FOUND),
     }
 }
 

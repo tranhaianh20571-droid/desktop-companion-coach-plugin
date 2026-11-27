@@ -158,6 +158,7 @@ export function OverviewTab({ snapshot, data, days, project, aiReady, onConfigur
         </div>
       </section>}
     </div>
+    <PreviewDialog ai={ai} />
   </div>
 }
 

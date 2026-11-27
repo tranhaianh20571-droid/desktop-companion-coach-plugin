@@ -20,6 +20,12 @@ pub struct Job {
 #[derive(Default)]
 pub struct Jobs(Mutex<HashMap<String, Job>>);
 
+pub enum CancelOutcome {
+    Unknown,
+    Finished,
+    Cancelled,
+}
+
 pub fn new_id() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -110,22 +116,22 @@ impl Jobs {
         job.result.clone().map(Ok)
     }
 
-    pub fn cancel(&self, id: &str) -> bool {
+    pub fn cancel(&self, id: &str) -> CancelOutcome {
         let Ok(mut jobs) = self.lock() else {
-            return false;
+            return CancelOutcome::Unknown;
         };
         let Some(job) = jobs.get_mut(id) else {
-            return false;
+            return CancelOutcome::Unknown;
         };
         if job.finished.is_some() {
-            return false;
+            return CancelOutcome::Finished;
         }
         if let Some(handle) = job.abort.take() {
             handle.abort();
         }
         job.stage = "cancelled";
         job.finished = Some(Instant::now());
-        true
+        CancelOutcome::Cancelled
     }
 
     pub fn known(&self, id: &str) -> bool {
