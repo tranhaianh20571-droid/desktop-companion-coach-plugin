@@ -1,0 +1,90 @@
+{
+  "schemaVersion": 1,
+  "id": "com.desktopcompanion.coach",
+  "name": "AI 协作复盘",
+  "version": "0.1.0",
+  "engines": {
+    "pet": ">=0.1.0, <0.2.0",
+    "api": 1
+  },
+  "entry": {
+    "ui": "ui/index.html"
+  },
+  "contributes": {
+    "menu": {
+      "label": "AI 协作复盘",
+      "icon": "ui/icon.svg",
+      "window": "coach",
+      "order": 20
+    },
+    "settings": [
+      {
+        "label": "模型设置",
+        "icon": "ui/icon-model.svg",
+        "window": "model",
+        "order": 20
+      }
+    ],
+    "windows": [
+      {
+        "id": "coach",
+        "title": "AI 协作复盘",
+        "width": 960,
+        "height": 720,
+        "minWidth": 460,
+        "minHeight": 500
+      },
+      {
+        "id": "model",
+        "title": "AI 协作复盘 · 模型设置",
+        "ui": "ui/model/index.html",
+        "width": 560,
+        "height": 640,
+        "minWidth": 420,
+        "minHeight": 420
+      }
+    ]
+  },
+  "permissions": {
+    "sidecar": true
+  },
+  "sidecar": {
+    "command": "bin/coach-sidecar.exe",
+    "args": [
+      "--port",
+      "${port}",
+      "--data-dir",
+      "${dataDir}",
+      "--log-file",
+      "${logFile}"
+    ],
+    "health": {
+      "path": "/health"
+    },
+    "lifecycle": "window",
+    "limits": {
+      "maxInFlight": 2
+    },
+    "endpoints": [
+      { "id": "health", "method": "GET", "path": "/health", "timeoutMs": 5000, "maxBytes": 65536 },
+      { "id": "snapshot", "method": "POST", "path": "/api/snapshot", "timeoutMs": 30000, "maxBytes": 8388608 },
+      { "id": "insights", "method": "POST", "path": "/api/insights", "timeoutMs": 60000, "maxBytes": 16777216 },
+      { "id": "ai.prepare", "method": "POST", "path": "/api/ai/prepare", "timeoutMs": 10000, "maxBytes": 2097152 },
+      { "id": "ai.send", "method": "POST", "path": "/api/ai/send", "timeoutMs": 10000, "maxBytes": 65536 },
+      { "id": "ai.discard", "method": "POST", "path": "/api/ai/discard", "timeoutMs": 10000, "maxBytes": 65536 },
+      { "id": "job.status", "method": "POST", "path": "/api/jobs/status", "timeoutMs": 10000, "maxBytes": 4096 },
+      { "id": "job.result", "method": "POST", "path": "/api/jobs/result", "timeoutMs": 30000, "maxBytes": 16777216 },
+      { "id": "job.cancel", "method": "POST", "path": "/api/jobs/cancel", "timeoutMs": 10000, "maxBytes": 65536 },
+      { "id": "templates.list", "method": "POST", "path": "/api/templates/list", "timeoutMs": 10000, "maxBytes": 2097152 },
+      { "id": "templates.save", "method": "POST", "path": "/api/templates/save", "timeoutMs": 10000, "maxBytes": 65536 },
+      { "id": "templates.delete", "method": "POST", "path": "/api/templates/delete", "timeoutMs": 10000, "maxBytes": 65536 },
+      { "id": "templates.export", "method": "POST", "path": "/api/templates/export", "timeoutMs": 10000, "maxBytes": 4194304 },
+      { "id": "templates.import", "method": "POST", "path": "/api/templates/import", "timeoutMs": 10000, "maxBytes": 4194304 },
+      { "id": "settings.get", "method": "POST", "path": "/api/settings/get", "timeoutMs": 10000, "maxBytes": 1048576 },
+      { "id": "settings.set", "method": "POST", "path": "/api/settings/set", "timeoutMs": 10000, "maxBytes": 65536 },
+      { "id": "model.get", "method": "POST", "path": "/api/model/get", "timeoutMs": 10000, "maxBytes": 65536 },
+      { "id": "model.save", "method": "POST", "path": "/api/model/save", "timeoutMs": 10000, "maxBytes": 65536 },
+      { "id": "model.test", "method": "POST", "path": "/api/model/test", "timeoutMs": 120000, "maxBytes": 65536 }
+    ]
+  }
+}
