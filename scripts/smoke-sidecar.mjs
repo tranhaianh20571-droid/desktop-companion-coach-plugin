@@ -61,6 +61,32 @@ try {
     body: JSON.stringify({ hiddenEntries: [], quizHistory: [], prefs: {} }),
   })
   console.log('settings', settings.status, await settings.text())
+
+  const model = await fetch(url('/api/model/get'), { method: 'POST', headers, body: '{}' })
+  console.log('model', model.status, (await model.text()).slice(0, 160))
+
+  const snapshot = await fetch(url('/api/snapshot'), {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ days: 7 }),
+  })
+  const snapshotText = await snapshot.text()
+  console.log('snapshot', snapshot.status, 'bytes', snapshotText.length)
+
+  const insights = await fetch(url('/api/insights'), {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ days: 7 }),
+  })
+  const insightsText = await insights.text()
+  console.log('insights', insights.status, 'bytes', insightsText.length)
+
+  const prepare = await fetch(url('/api/ai/prepare'), {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ kind: 'rewrite', text: '整理一下这句话' }),
+  })
+  console.log('prepare-without-model', prepare.status, (await prepare.text()).slice(0, 120))
 } finally {
   child.stdin.write('shutdown\n')
   const exited = await Promise.race([

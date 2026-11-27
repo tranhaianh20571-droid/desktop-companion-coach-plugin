@@ -12,14 +12,19 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use coach_core::{settings, templates};
+mod jobs;
+
+use coach_core::{ai, db, insights, llm, settings, templates};
 use serde::Deserialize;
 use serde_json::json;
 
 struct App {
     token: String,
     data_dir: PathBuf,
+    db_path: PathBuf,
     log: Mutex<std::fs::File>,
+    previews: ai::PreviewStore,
+    jobs: jobs::Jobs,
 }
 
 type Shared = Arc<App>;
@@ -176,6 +181,222 @@ async fn settings_set(
     }
 }
 
+
+fn json_code<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| "invalid_request".into())
+}
+
+fn coach_fail(error: db::CoachError) -> axum::response::Response {
+    let code = json_code(&error);
+    let status = if code == "database_missing" {
+        StatusCode::CONFLICT
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    fail(&code, status)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RangeBody {
+    days: u32,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    conversation: Option<String>,
+}
+
+async fn snapshot(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(body): Json<RangeBody>,
+) -> impl IntoResponse {
+    if !authorized(&app, &headers) {
+        return fail("token_invalid", StatusCode::UNAUTHORIZED);
+    }
+    match db::snapshot(&app.db_path, body.days, body.project, body.conversation) {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => coach_fail(error),
+    }
+}
+
+async fn insights_handler(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(body): Json<RangeBody>,
+) -> impl IntoResponse {
+    if !authorized(&app, &headers) {
+        return fail("token_invalid", StatusCode::UNAUTHORIZED);
+    }
+    match insights::insights(&app.db_path, body.days, body.project, body.conversation) {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => coach_fail(error),
+    }
+}
+
+async fn model_get(State(app): State<Shared>, headers: HeaderMap) -> impl IntoResponse {
+    if !authorized(&app, &headers) {
+        return fail("token_invalid", StatusCode::UNAUTHORIZED);
+    }
+    match llm::get_settings(&app.data_dir) {
+        Ok(view) => Json(view).into_response(),
+        Err(error) => fail(&json_code(&error), StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+async fn model_save(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(input): Json<llm::ModelSettingsInput>,
+) -> impl IntoResponse {
+    if !authorized(&app, &headers) {
+        return fail("token_invalid", StatusCode::UNAUTHORIZED);
+    }
+    match llm::save_settings(&app.data_dir, &input) {
+        Ok(view) => Json(view).into_response(),
+        Err(error) => fail(&json_code(&error), StatusCode::BAD_REQUEST),
+    }
+}
+
+async fn model_test(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(input): Json<llm::ModelSettingsInput>,
+) -> impl IntoResponse {
+    if !authorized(&app, &headers) {
+        return fail("token_invalid", StatusCode::UNAUTHORIZED);
+    }
+    match llm::test_settings(&app.data_dir, &input).await {
+        Ok(report) => Json(report).into_response(),
+        Err(error) => fail(&json_code(&error), StatusCode::BAD_GATEWAY),
+    }
+}
+
+async fn ai_prepare(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(task): Json<ai::AiTask>,
+) -> impl IntoResponse {
+    if !authorized(&app, &headers) {
+        return fail("token_invalid", StatusCode::UNAUTHORIZED);
+    }
+    let model = match llm::load_runtime(&app.data_dir) {
+        Ok(model) => model,
+        Err(error) => return fail(&json_code(&error), StatusCode::BAD_REQUEST),
+    };
+    match app.previews.prepare(&app.db_path, &model, task) {
+        Ok(preview) => Json(preview).into_response(),
+        Err(error) => fail(&json_code(&error), StatusCode::BAD_REQUEST),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SendBody {
+    preview_id: String,
+    #[serde(default)]
+    keep: Vec<String>,
+}
+
+async fn ai_send(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(body): Json<SendBody>,
+) -> impl IntoResponse {
+    if !authorized(&app, &headers) {
+        return fail("token_invalid", StatusCode::UNAUTHORIZED);
+    }
+    let pending = match app.previews.take(&body.preview_id, &body.keep) {
+        Ok(pending) => pending,
+        Err(error) => return fail(&json_code(&error), StatusCode::BAD_REQUEST),
+    };
+    let model = match llm::load_runtime(&app.data_dir) {
+        Ok(model) => model,
+        Err(error) => return fail(&json_code(&error), StatusCode::BAD_REQUEST),
+    };
+    let job_id = jobs::new_id();
+    if let Err(code) = app.jobs.insert(&job_id) {
+        return fail(&code, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    let app_for_job = app.clone();
+    let job_for_task = job_id.clone();
+    let handle = tokio::spawn(async move {
+        app_for_job.jobs.stage(&job_for_task, "requesting");
+        let outcome = ai::send(&model, pending).await;
+        let mapped = outcome
+            .map(|result| serde_json::to_value(result).unwrap_or(serde_json::Value::Null))
+            .map_err(|error| json_code(&error));
+        app_for_job.jobs.finish(&job_for_task, mapped);
+    });
+    app.jobs.attach(&job_id, handle.abort_handle());
+    Json(json!({ "jobId": job_id })).into_response()
+}
+
+async fn ai_discard(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(body): Json<IdBody>,
+) -> impl IntoResponse {
+    if !authorized(&app, &headers) {
+        return fail("token_invalid", StatusCode::UNAUTHORIZED);
+    }
+    app.previews.discard(&body.id);
+    Json(json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JobBody {
+    job_id: String,
+}
+
+async fn job_status(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(body): Json<JobBody>,
+) -> impl IntoResponse {
+    if !authorized(&app, &headers) {
+        return fail("token_invalid", StatusCode::UNAUTHORIZED);
+    }
+    match app.jobs.status(&body.job_id) {
+        Some(value) => Json(value).into_response(),
+        None => fail("job_unknown", StatusCode::NOT_FOUND),
+    }
+}
+
+async fn job_result(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(body): Json<JobBody>,
+) -> impl IntoResponse {
+    if !authorized(&app, &headers) {
+        return fail("token_invalid", StatusCode::UNAUTHORIZED);
+    }
+    match app.jobs.result(&body.job_id) {
+        Some(Ok(value)) => Json(value).into_response(),
+        Some(Err(code)) => fail(&code, StatusCode::BAD_GATEWAY),
+        None => fail("job_unknown", StatusCode::NOT_FOUND),
+    }
+}
+
+async fn job_cancel(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(body): Json<JobBody>,
+) -> impl IntoResponse {
+    if !authorized(&app, &headers) {
+        return fail("token_invalid", StatusCode::UNAUTHORIZED);
+    }
+    if app.jobs.cancel(&body.job_id) {
+        Json(json!({ "ok": true })).into_response()
+    } else {
+        fail("job_unknown", StatusCode::NOT_FOUND)
+    }
+}
+
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter()
         .position(|value| value == name)
@@ -214,7 +435,7 @@ async fn main() -> Result<(), String> {
         .map_err(|_| "invalid --port")?;
     let data_dir = PathBuf::from(arg(&args, "--data-dir").ok_or("missing --data-dir")?);
     let log_file = PathBuf::from(arg(&args, "--log-file").ok_or("missing --log-file")?);
-    let _db = arg(&args, "--db")
+    let db_path = arg(&args, "--db")
         .map(PathBuf::from)
         .unwrap_or_else(default_db_path);
     std::fs::create_dir_all(&data_dir).map_err(|error| error.to_string())?;
@@ -236,7 +457,10 @@ async fn main() -> Result<(), String> {
     let app = Arc::new(App {
         token,
         data_dir,
+        db_path,
         log: Mutex::new(file),
+        previews: ai::PreviewStore::default(),
+        jobs: jobs::Jobs::default(),
     });
 
     let router = Router::new()
@@ -249,6 +473,17 @@ async fn main() -> Result<(), String> {
         .route("/api/templates/import", post(templates_import))
         .route("/api/settings/get", post(settings_get))
         .route("/api/settings/set", post(settings_set))
+        .route("/api/snapshot", post(snapshot))
+        .route("/api/insights", post(insights_handler))
+        .route("/api/model/get", post(model_get))
+        .route("/api/model/save", post(model_save))
+        .route("/api/model/test", post(model_test))
+        .route("/api/ai/prepare", post(ai_prepare))
+        .route("/api/ai/send", post(ai_send))
+        .route("/api/ai/discard", post(ai_discard))
+        .route("/api/jobs/status", post(job_status))
+        .route("/api/jobs/result", post(job_result))
+        .route("/api/jobs/cancel", post(job_cancel))
         .with_state(app.clone());
 
     log(&app, &format!("listening on 127.0.0.1:{port}"));
