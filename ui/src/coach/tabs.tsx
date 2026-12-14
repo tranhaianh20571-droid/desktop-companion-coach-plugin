@@ -3,8 +3,9 @@ import { useEffect, useMemo, useState } from 'react'
 import { coachApi } from '@/shell/ipc'
 import {
   AiOfflineHint, AiStatus, DailyChart, EmptyState, EvidenceList, ExplainResult, HBars, HourChart, Icon,
-  Meter, PreviewDialog, Ring, SectionHead, StackBar, Stat, WeekChart, bySeverity, clock, copyText,
+  Meter, PreviewDialog, Ring, SectionHead, SourceTag, StackBar, Stat, WeekChart, bySeverity, clock, copyText,
   dateTime, duration, groupNameOf, list, metricParts, num, obj, pct, str, tokenParts, useAi,
+  SEVERITY_PENALTY, SOURCE_HINT,
   type HBarItem,
 } from './shared'
 import type { CoachDays, CoachInsights, CoachSnapshot, Evidence, Finding, Template, TemplateInput } from './types'
@@ -29,8 +30,8 @@ const TIER: Record<string, string> = {
   'little-execution': '几乎只提问',
 }
 
-const STATUS_LABEL: Record<string, string> = { passed: '通过', insufficient: '样本不足', unsupported: '无法评估' }
-const STATUS_TONE: Record<string, string> = { passed: 'ok', insufficient: 'na', unsupported: 'na' }
+const STATUS_LABEL: Record<string, string> = { passed: '通过', insufficient: '样本不足' }
+const STATUS_TONE: Record<string, string> = { passed: 'ok', insufficient: 'na' }
 
 const weakest = (groups: CoachInsights['groups']) => {
   const evaluated = groups.filter((group) => group.evaluated > 0)
@@ -73,8 +74,8 @@ export function OverviewTab({ snapshot, data, days, project, aiReady, onConfigur
   return <div className="coach-page">
     <section className="coach-band" aria-label="成绩带">
       <div className="coach-band-top">
-        <div className="coach-score" role="group" aria-label={score == null ? '综合分暂无可评估分组' : `综合分 ${score} 分，五组平均`}>
-          <div className="coach-score-k">综合分 <span className="coach-chip coach-chip--na">五组平均</span></div>
+        <div className="coach-score" role="group" aria-label={score == null ? '综合分暂无可评估分组' : `综合分 ${score} 分，四组平均`}>
+          <div className="coach-score-k">综合分 <span className="coach-chip coach-chip--na">四组平均</span>{data && <span className="coach-chip coach-chip--na" title="评分标准版本。改版后分数不可比，只和自己比。">标准 v{data.schemaVersion}</span>}</div>
           <div className="coach-score-v">
             <span className="coach-score-big num">{score ?? '—'}</span>
             <span className="coach-score-of num">/100</span>
@@ -92,8 +93,8 @@ export function OverviewTab({ snapshot, data, days, project, aiReady, onConfigur
         </div>
       </div>
       {data && <>
-        <div className="coach-seg-legend"><span className="t">五组习惯</span><span className="coach-aside">点组看诊断</span></div>
-        <div className="coach-segs" role="group" aria-label="五组习惯评分">
+        <div className="coach-seg-legend"><span className="t">四组习惯</span><span className="coach-aside">点组看诊断</span></div>
+        <div className="coach-segs" role="group" aria-label="四组习惯评分">
           {data.groups.map((group) => <button
             key={group.id}
             type="button"
@@ -181,7 +182,6 @@ export function DiagnosisTab({ data, days, project, aiReady, onOpen, onConfigure
   const statusCounts = {
     passed: data.findings.filter((finding) => finding.status === 'passed').length,
     insufficient: data.findings.filter((finding) => finding.status === 'insufficient').length,
-    unsupported: data.findings.filter((finding) => finding.status === 'unsupported').length,
   }
   const explain = (finding: Finding) => {
     setExplaining(finding)
@@ -201,7 +201,7 @@ export function DiagnosisTab({ data, days, project, aiReady, onOpen, onConfigure
 
   return <div className="coach-pad">
     <section className="coach-sec">
-      <SectionHead title="五组评分" aside="点组筛选">
+      <SectionHead title="四组评分" aside="点组筛选">
         <span className="coach-badge-count num">{totalTriggered}<em>/{totalEvaluated}</em></span>
       </SectionHead>
       <div className="coach-groups">
@@ -218,6 +218,15 @@ export function DiagnosisTab({ data, days, project, aiReady, onOpen, onConfigure
           <span className="sc num">{group.evaluated ? group.score : '—'}</span>
         </button>)}
       </div>
+      <details className="coach-fold coach-how">
+        <summary><Icon name="chev" />分数怎么算 <span className="coach-chip coach-chip--na">标准 v{data.schemaVersion}</span></summary>
+        <div className="coach-fold-body">
+          <p>每组从 100 分起，触发一条规则扣一次：严重 −{SEVERITY_PENALTY.high}、注意 −{SEVERITY_PENALTY.medium}、提示 −{SEVERITY_PENALTY.low}。综合分是四组的平均。样本不足的规则不参与。</p>
+          <p>这是一份<b>习惯清单</b>，不是测量。分数只在和自己比的时候有意义（比上期、哪条从触发变成通过），不要当成绝对水平。</p>
+          <p>每条规则旁边的小标签是门槛的来源：「官方原则」「上游默认」有出处可查；虚线框的「未校准」「插件自定」「上游改值」是判断值，不是硬标准。悬停可以看说明。</p>
+          <p>评分标准改版后分数不可比，当前为 v{data.schemaVersion}（四组、12/7/3）。</p>
+        </div>
+      </details>
     </section>
 
     {!aiReady && <AiOfflineHint onConfigure={onConfigure} />}
@@ -236,6 +245,7 @@ export function DiagnosisTab({ data, days, project, aiReady, onOpen, onConfigure
                 <span className={`coach-sevdot coach-sevdot--${finding.severity}`} role="img" aria-label={finding.severity === 'high' ? '严重' : finding.severity === 'medium' ? '注意' : '提示'} />
                 <span className="g">{groupName(finding.group)}</span>
                 <span className="t">{finding.title}</span>
+                <SourceTag source={finding.source} />
                 <span className="m num">{figure.value}{figure.unit && <small>{figure.unit}</small>}</span>
                 <Icon name="chev" />
               </summary>
@@ -246,6 +256,7 @@ export function DiagnosisTab({ data, days, project, aiReady, onOpen, onConfigure
                   <div className="coach-sub-body">
                     <dl className="coach-facts">
                       <dt>判定</dt><dd>{finding.threshold}</dd>
+                      <dt>门槛来源</dt><dd><SourceTag source={finding.source} /> {SOURCE_HINT[finding.source]}</dd>
                       <dt>本次</dt><dd>{finding.metric}</dd>
                       {finding.example && <><dt>示范</dt><dd><div className="coach-example"><pre>{finding.example}</pre></div></dd></>}
                     </dl>
@@ -273,7 +284,6 @@ export function DiagnosisTab({ data, days, project, aiReady, onOpen, onConfigure
           <Icon name="chev" />未触发规则
           <span className="coach-chip coach-chip--ok">通过 {statusCounts.passed}</span>
           <span className="coach-chip coach-chip--na">样本不足 {statusCounts.insufficient}</span>
-          <span className="coach-chip coach-chip--na">无法评估 {statusCounts.unsupported}</span>
         </summary>
         <div className="coach-fold-body">
           {others.length === 0
@@ -281,7 +291,7 @@ export function DiagnosisTab({ data, days, project, aiReady, onOpen, onConfigure
             : others.map((finding) => <div className="coach-rule" key={finding.id}>
               <span>{finding.title}</span>
               <span className="g">{groupName(finding.group)}</span>
-              <span className={`coach-chip coach-chip--${STATUS_TONE[finding.status] ?? 'na'}`}>{STATUS_LABEL[finding.status] ?? '无法评估'}</span>
+              <span className={`coach-chip coach-chip--${STATUS_TONE[finding.status] ?? 'na'}`}>{STATUS_LABEL[finding.status] ?? '—'}</span>
             </div>)}
         </div>
       </details>
@@ -304,7 +314,26 @@ export function PromptsTab({ data }: TabProps) {
   const prompts = data.prompts
   const curiosity = prompts.curiosity
   const shortPercent = pct(prompts.shortRate)
-  const example = data.findings.find((finding) => finding.id === 'no-spec-structure' || finding.id === 'lazy-prompting')?.example
+  const example = data.findings.find((finding) => finding.id === 'lazy-prompting')?.example
+  // Pull the task-group numbers straight from the findings so this page agrees with the diagnosis page.
+  const metricOf = (id: string) => data.findings.find((finding) => finding.id === id)
+  const statusOf = (id: string) => metricOf(id)?.status
+  const pctOf = (id: string) => {
+    const match = metricOf(id)?.metric.match(/(\d+)\/(\d+)（(\d+)%）/u)
+    return match ? Number(match[3]) : null
+  }
+  const planned = pctOf('no-spec-driven-development')
+  const judged = (() => {
+    const metric = metricOf('vague-bug-report')?.metric
+    const match = metric?.match(/(\d+)\/(\d+)（(\d+)%）/u)
+    if (!match || Number(match[2]) === 0) return null
+    return 100 - Number(match[3])
+  })()
+  const taskRings = [
+    { label: '按方案推进', value: planned, note: statusOf('no-spec-driven-development') === 'insufficient' ? '样本不足' : undefined },
+    { label: '问题描述带判据', value: judged, note: statusOf('vague-bug-report') === 'insufficient' ? '样本不足' : undefined },
+    { label: '点名文件', value: Math.round(prompts.fileRefRate * 100), note: undefined },
+  ]
   return <div className="coach-pad">
     <section className="coach-sec">
       <SectionHead title="长度分布" aside={<><b className="num">{num.format(prompts.count)}</b> 条 · 过短 <b className="num">{shortPercent}</b></>} />
@@ -314,16 +343,17 @@ export function PromptsTab({ data }: TabProps) {
         display: `${num.format(bucket.count)} 条`,
         tone: index === 0 ? 'warn' : undefined,
       }))} />
-      <details className="coach-fold"><summary><Icon name="chev" />口径说明</summary><div className="coach-fold-body"><p>按有效字符计（中文 1 字按 2 计）。过短指少于 30 个有效字符。</p><p>约束指「只改…」「不要…」「必须…」；结构指分点、标题或「目标 / 验收」这类标签；路径指点名文件或目录。共 {num.format(prompts.multiTurnSessions)} 个 3 轮以上的对话。</p><p>提问占 {pct(curiosity.inquiryShare)}。先弄清方案和风险再动手，返工更少。</p></div></details>
+      <details className="coach-fold"><summary><Icon name="chev" />口径说明</summary><div className="coach-fold-body"><p>按有效字符计（中文 1 字按 2 计）。过短指少于 30 个有效字符；短提示只在动手改代码的轮次里才算问题，纯问答不算。</p><p>共 {num.format(prompts.multiTurnSessions)} 个 3 轮以上的对话。提问占 {pct(curiosity.inquiryShare)}。</p></div></details>
     </section>
 
     <section className="coach-sec">
-      <SectionHead title="三个比率" aside="占全部提示" />
+      <SectionHead title="任务交代" aside="与诊断页同一口径" />
       <div className="coach-rings">
-        <Ring label="约束" value={prompts.constraintRate * 100} />
-        <Ring label="结构" value={prompts.structuredFirstRate * 100} low={prompts.structuredFirstRate < 0.2} />
-        <Ring label="路径" value={prompts.fileRefRate * 100} />
+        {taskRings.map((ring) => ring.value == null
+          ? <Ring key={ring.label} label={ring.label} value={0} note={ring.note ?? '本期无数据'} />
+          : <Ring key={ring.label} label={ring.label} value={ring.value} note={ring.note} />)}
       </div>
+      <p className="coach-muted coach-rings-note">三个数都来自「任务交代」组的规则。不要求提示写得多、写得多有结构，只看模型缺的信息你给了没有。</p>
     </section>
 
     <section className="coach-sec">
@@ -374,7 +404,7 @@ export function ContextTab({ data }: TabProps) {
     </section>
 
     <section className="coach-sec">
-      <SectionHead title="输入 token 去向" aside="命中按缓存价计费" />
+      <SectionHead title="输入 token 去向" aside="仅统计，不评分" />
       {usage.inputTokens > 0
         ? <>
           <StackBar
@@ -422,7 +452,7 @@ export function ContextTab({ data }: TabProps) {
         <p>费用：ZCode 记录 {usage.cost > 0 ? `$${usage.cost.toFixed(2)}` : '暂不可用'}；部分服务不上报金额，这里不自行换算。</p>
         <p>输出 token 中含推理 <b className="num">{num.format(usage.reasoningTokens)}</b>，首字中位 {duration(usage.medianFirstTokenMs)}。</p>
         <p>共 {num.format(usage.replies)} 次模型回复，{num.format(usage.failedReplies)} 次失败回复；工具调用 {num.format(usage.toolCalls)} 次。</p>
-        <p>压缩后早期约束可能被淡化；长任务中途先让 AI 总结再继续。</p>
+        <p>缓存命中率、推理档位分布、响应延迟由模型和服务商决定，用户无法控制，本页只作参考，不参与评分。唯一参与评分的是「上下文反复压缩」和「上下文溢出」两条。</p>
       </div>
     </details>
   </div>
@@ -449,7 +479,7 @@ export function RhythmTab({ data }: TabProps) {
         <WeekChart weekdays={weekdays} />
       </section>
       <section className="coach-sec">
-        <SectionHead title="时段占比" />
+        <SectionHead title="使用时段" aside="仅统计，不评分" />
         <div className="coach-rings coach-rings--duo">
           <Ring label="深夜" value={rhythm.lateNightShare * 100} />
           <Ring label="周末" value={rhythm.weekendShare * 100} />
@@ -479,8 +509,7 @@ export function RhythmTab({ data }: TabProps) {
       <summary><Icon name="chev" />详情 · 活跃与连续使用</summary>
       <div className="coach-fold-body">
         <p>活跃 <b className="num">{num.format(rhythm.activeDays)}</b> 天 · 估算工作 <b className="num">{rhythm.workHours.toFixed(1)}</b> 小时 · 连续使用 <b className="num">{num.format(rhythm.streak)}</b> 天。</p>
-        {rhythm.streak >= 14 && <p className="coach-warn">已连续使用 {num.format(rhythm.streak)} 天，注意休息。</p>}
-        <p>深夜为 22 点到次日 5 点；心流只统计 3 轮以上的对话。</p>
+        <p>深夜为 22 点到次日 5 点。作息和协作质量无关，这两个数只作统计，不参与评分。心流只统计 3 轮以上的对话，对应「专注被打断」规则。</p>
       </div>
     </details>
   </div>
@@ -587,105 +616,8 @@ export function SkillsTab({ data, days, project, aiReady, onSaveTemplate, onConf
   </div>
 }
 
-/* ================= 学习 ================= */
-
-interface QuizRecord { at: number; correct: number; total: number; difficulty: string }
-const QUIZ_KEY = 'coach.quiz.history'
-const readHistory = (): QuizRecord[] => {
-  try { return (JSON.parse(localStorage.getItem(QUIZ_KEY) ?? '[]') as QuizRecord[]).slice(0, 20) } catch { return [] }
-}
-
-export function LearnTab({ data, days, project, aiReady, onConfigure }: TabProps) {
-  const ai = useAi()
-  const [difficulty, setDifficulty] = useState<'easy' | 'medium' | 'hard'>('medium')
-  const [answers, setAnswers] = useState<Record<number, number>>({})
-  const [history, setHistory] = useState<QuizRecord[]>(readHistory)
-  const [recorded, setRecorded] = useState(false)
-  const questions = ai.flow.stage === 'done' ? list(ai.flow.result.data.questions).map(obj) : []
-  const finished = questions.length > 0 && questions.every((_, index) => answers[index] !== undefined)
-  const weak = weakest(data.groups)
-  const focus = bySeverity(data.findings.filter((finding) => finding.status === 'triggered' && (!weak || finding.group === weak.id)))[0]
-    ?? bySeverity(data.findings.filter((finding) => finding.status === 'triggered'))[0]
-  useEffect(() => {
-    if (!finished || recorded) return
-    const correct = questions.filter((question, index) => Number(question.answer) === answers[index]).length
-    const next = [{ at: Date.now(), correct, total: questions.length, difficulty }, ...history].slice(0, 20)
-    try { localStorage.setItem(QUIZ_KEY, JSON.stringify(next)) } catch { /* history is optional */ }
-    setHistory(next)
-    setRecorded(true)
-  }, [finished, recorded, questions, answers, history, difficulty])
-  const begin = () => { setAnswers({}); setRecorded(false); void ai.start({ kind: 'quiz', days, project, difficulty }) }
-  return <div className="coach-pad">
-    <section className="coach-sec">
-      <SectionHead title="今天练一个" aside={weak ? `针对 ${weak.name}` : '暂无可评估分组'} />
-      {focus
-        ? <div className="coach-lesson">
-          <div>
-            <div className="lh">本期触发</div>
-            <strong>{focus.title}</strong>
-            <p className="coach-muted">{focus.metric}</p>
-          </div>
-          <div>
-            <div className="lh">可以这样改</div>
-            <p>{focus.fix}</p>
-            {focus.example && <pre className="coach-tpl-body">{focus.example}</pre>}
-          </div>
-        </div>
-        : <p className="coach-muted">这个范围没有触发问题，换一个时段看看。</p>}
-    </section>
-
-    <section className="coach-sec">
-      <SectionHead title="练习题" aside="模型按触发的问题出 3 道单选题">
-        <div className="coach-seg coach-seg--light" role="group" aria-label="难度">
-          {(['easy', 'medium', 'hard'] as const).map((level) => <button key={level} type="button" aria-pressed={difficulty === level} onClick={() => setDifficulty(level)}>
-            {level === 'easy' ? '入门' : level === 'medium' ? '中等' : '进阶'}
-          </button>)}
-        </div>
-        <button type="button" className="coach-btn coach-btn--solid" disabled={!aiReady} title={aiReady ? undefined : '先在模型设置里配置模型'} onClick={begin}>出题</button>
-      </SectionHead>
-      <AiStatus ai={ai} idle={!aiReady
-        ? <AiOfflineHint onConfigure={onConfigure} />
-        : <p className="coach-muted">选好难度后点「出题」，模型会结合本期的触发项出题。</p>}>
-        {() => {
-          if (!questions.length) return <p className="coach-state" role="status">模型没有返回题目，请重试。</p>
-          return <ol className="coach-quiz">
-            {questions.map((question, index) => {
-              const answer = Number(question.answer)
-              const picked = answers[index]
-              return <li key={index}>
-                <p>{str(question.question)}</p>
-                <div role="radiogroup" aria-label={`第 ${index + 1} 题`}>
-                  {list(question.choices).map((choice, choiceIndex) => <button
-                    key={choiceIndex}
-                    type="button"
-                    role="radio"
-                    aria-checked={picked === choiceIndex}
-                    disabled={picked !== undefined}
-                    className={picked === undefined ? '' : choiceIndex === answer ? 'is-right' : picked === choiceIndex ? 'is-wrong' : ''}
-                    onClick={() => setAnswers((current) => ({ ...current, [index]: choiceIndex }))}
-                  ><span className="k">{String.fromCharCode(65 + choiceIndex)}</span><span>{str(choice)}</span></button>)}
-                </div>
-                {picked !== undefined && <p className="coach-qfb"><b>{picked === answer ? '答对了。' : `正确答案是 ${String.fromCharCode(65 + answer)}。`}</b>{str(question.explanation)}</p>}
-              </li>
-            })}
-          </ol>
-        }}
-      </AiStatus>
-    </section>
-
-    {history.length > 0 && <section className="coach-sec">
-      <SectionHead title="最近成绩" />
-      <div className="coach-history">
-        {history.slice(0, 8).map((record) => <div className="coach-history-row" key={record.at}>
-          <span>{dateTime.format(record.at)}</span>
-          <Meter value={record.correct} max={record.total} label={`${record.correct}/${record.total}`} />
-          <span className="num">{record.correct}/{record.total}</span>
-        </div>)}
-      </div>
-    </section>}
-    <PreviewDialog ai={ai} />
-  </div>
-}
+// 学习板块在 learn.tsx；它需要独立的 AI 流程（出题、批改），不在这里展开。
+export { LearnTab } from './learn'
 
 /* ================= 模板库 ================= */
 

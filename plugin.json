@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "com.desktopcompanion.coach",
   "name": "AI 协作复盘",
-  "version": "0.1.1",
+  "version": "0.2.5",
   "engines": {
     "pet": ">=0.1.0, <0.2.0",
     "api": 1

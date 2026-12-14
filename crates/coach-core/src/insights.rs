@@ -1,7 +1,7 @@
 // Local Coach analysis over the read-only ZCode session store.
-// Rules and thresholds follow microsoft/AI-Engineering-Coach @ e8e2eec (MIT), adapted where
-// ZCode's agentic turns differ; see THIRD_PARTY_NOTICES.md. Only aggregates and short,
-// masked excerpts leave this module.
+// Rules started from microsoft/AI-Engineering-Coach @ e8e2eec (MIT) and were reworked against
+// the 2026 vendor guides; see docs/scoring-standard.md and THIRD_PARTY_NOTICES.md. Only
+// aggregates and short, masked excerpts leave this module.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -27,6 +27,8 @@ const EXCERPT: usize = 160;
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CoachInsights {
+    /// Scoring schema: 1 = five groups, penalties 25/12/5, `unsupported` status; 2 = four groups, 12/7/3.
+    pub schema_version: u32,
     pub days: u32,
     pub project: Option<String>,
     pub conversation: Option<String>,
@@ -39,6 +41,30 @@ pub struct CoachInsights {
     pub findings: Vec<Finding>,
     pub groups: Vec<GroupScore>,
     pub turns: Vec<TurnView>,
+    /// Real turns worth practising on; sampled, masked, never the whole prompt.
+    pub scenarios: Vec<Scenario>,
+}
+
+/// One real turn the learn tab can build a question around: what the user wrote, what the
+/// assistant had just said, and what the session record shows happened next. Together these
+/// are enough for the user to redo the turn from scratch.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Scenario {
+    /// Masked excerpt of the prompt to practise on.
+    pub prompt: String,
+    /// Masked tail of the assistant's last reply before this prompt: where the work stood.
+    pub reply: Option<String>,
+    /// Masked excerpt of the previous prompt in the same conversation, if any; what was asked before.
+    pub before: Option<String>,
+    /// What the record shows happened next: tools called, lines written, time taken.
+    pub outcome: String,
+    /// Rule ids this turn illustrates, all live in this period.
+    pub tags: Vec<&'static str>,
+    /// Position in its conversation, 1-based; 1 means it opened the conversation.
+    pub turn: usize,
+    /// Workspace name, not the internal id.
+    pub project: String,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -182,6 +208,8 @@ pub struct Finding {
     pub severity: &'static str,
     pub metric: String,
     pub threshold: &'static str,
+    /// Threshold provenance: official_partial | upstream_default | upstream_changed | plugin_own | uncalibrated
+    pub source: &'static str,
     pub fix: &'static str,
     pub example: Option<&'static str>,
     pub evidence: Vec<Evidence>,
@@ -248,7 +276,11 @@ pub(crate) fn mask_secrets(text: &str) -> String {
             (r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{12,}", "Bearer [令牌]"),
             (r"(?i)((?:api[_-]?key|access[_-]?token|token|secret|password|passwd|pwd|密码|密钥|令牌)\s*[:=：]\s*)[^\s,;'\x22]{4,}", "${1}[已隐藏]"),
             (r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "[邮箱]"),
-            (r"(?i)\b[A-Z]:[\\/]Users[\\/][^\\/\s]+", "%USERPROFILE%"),
+            // The whole path under the profile goes, not just the username: later segments name projects.
+            // No \b anchor: CJK text counts as word characters, so 「在C:\Users」 has no boundary; the
+            // neighbouring characters are captured and put back instead. A path ends at the first
+            // whitespace or punctuation, which is the best a line of prose can tell us.
+            (r"(?i)(^|[^A-Za-z0-9_])[A-Z]:[\\/]Users[\\/][^\\/\s]+(?:[\\/][^\s\x22'<>|,;，。；、（）()「」]*)?($|[^A-Za-z0-9_])", "$1%USERPROFILE%$2"),
             (r"\b[A-Fa-f0-9]{40,}\b", "[长串]"),
             (r"\b[A-Za-z0-9+/]{48,}={0,2}", "[长串]"),
         ]
@@ -319,13 +351,6 @@ fn is_shouting(text: &str) -> bool {
         && letters.iter().filter(|c| c.is_ascii_uppercase()).count() * 10 >= letters.len() * 9
 }
 
-fn filler_count(text: &str) -> usize {
-    static F: OnceLock<Regex> = OnceLock::new();
-    re(&F, r"(?i)\b(please|basically|actually|just|really|kind of|sort of|very)\b|麻烦|请你|帮我|一下|那个|就是|然后|其实|基本上|好像|有点")
-        .find_iter(text)
-        .count()
-}
-
 fn mentions_files(text: &str) -> bool {
     static F: OnceLock<Regex> = OnceLock::new();
     re(&F, r"(?i)[A-Z]:[\\/]|(?:^|[\s(（`'\x22])\.{0,2}/[\w.-]+/|\b[\w-]+\.(rs|ts|tsx|js|jsx|mjs|py|md|json|toml|ya?ml|css|scss|html|vue|go|java|kt|c|cc|cpp|h|hpp|cs|sql|txt|docx|pdf|xlsx|pptx|sh|ps1)\b")
@@ -342,6 +367,57 @@ fn mentions_spec(text: &str) -> bool {
     static S: OnceLock<Regex> = OnceLock::new();
     re(&S, r"(?i)\b[\w-]*(spec|design|plan|prd|readme|requirements?)[\w-]*\.md\b|设计文档|需求文档|方案文档|按照?(计划|方案|文档)")
         .is_match(text)
+}
+
+/// The user reports that something is broken, as opposed to asking for a feature.
+/// 「搞错」「方向错了」 are corrections, not bug reports, so bare 「错了」 is excluded.
+fn is_bug_report(text: &str) -> bool {
+    static B: OnceLock<Regex> = OnceLock::new();
+    re(
+        &B,
+        r"(?i)\b[A-Za-z]+(?:Error|Exception)\b|\b(error|exception|bug|crash(?:es|ed)?|fail(?:s|ed|ing)?|broken|doesn'?t work|not working|unexpected)\b|报错|出错|运行错了|结果错了|输出错了|失败了|挂了|崩了|不行|坏了|跑不起来|打不开|用不了|异常|不生效",
+    )
+    .is_match(text)
+}
+
+/// The prompt quotes the actual error text rather than just saying "it errors".
+fn has_error_text(text: &str) -> bool {
+    static E: OnceLock<Regex> = OnceLock::new();
+    re(
+        &E,
+        r"(?i)\b[A-Za-z]+Error\b|\b[A-Za-z]+Exception\b|Traceback|\bat [a-z_][\w.]*\(|error\s*[:：]|\bpanic\b|exit code \d+|错误[:：]|报错[:：]|异常[:：]|\b0x[0-9a-f]+\b|第\s*\d+\s*行|line \d+",
+    )
+    .is_match(text)
+}
+
+/// The prompt states what the correct behaviour should look like.
+fn has_expected(text: &str) -> bool {
+    static X: OnceLock<Regex> = OnceLock::new();
+    re(
+        &X,
+        r"(?i)\b(should|expect(?:ed|s)?|supposed to|ought to|want(?:ed)?|instead of|rather than)\b|期望|应该|应当|预期|想要|希望|正确(?:的)?(?:结果|行为|效果)|应该是|本应|而不是|结果应当",
+    )
+    .is_match(text)
+}
+
+/// After an interrupt, the next prompt says where to go instead.
+fn has_redirect(text: &str) -> bool {
+    static R: OnceLock<Regex> = OnceLock::new();
+    re(
+        &R,
+        r"(?i)\b(stop|wait|no,|hold on|instead|rather|don'?t|do not|not that|wrong direction|actually)\b|停|等一下|不对|不是这样|不是这个|换个|改用|我要的是|我想要的是|不要(?:继续|这样)|别(?:再|这样)|重新(?:来|做|写)|换一种|方向错了",
+    )
+    .is_match(text)
+}
+
+/// The prompt tells the model that its previous output was wrong.
+fn has_correction(text: &str) -> bool {
+    static C: OnceLock<Regex> = OnceLock::new();
+    re(
+        &C,
+        r"(?i)\b(wrong|incorrect|not what i|you (?:misunderstood|missed|didn'?t)|i said|that'?s not|still (?:not|wrong|broken|failing|doesn'?t)|fix (?:it|this)|redo)\b|不对|不是这样|不是这个|还是(?:不行|没|错|报错|失败|有问题)|又错|又不行|又报错|没有改|你没|你搞错|搞错了|弄错了|方向错了|我说的是|我要的是|误解了|重新(?:改|做|写|来)",
+    )
+    .is_match(text)
 }
 
 /// Skill Finder fingerprint: normalize, take the first four meaningful tokens, sort.
@@ -440,6 +516,8 @@ struct Reply {
     failed: bool,
     yolo: bool,
     plan: bool,
+    /// The reply's text parts joined; only read for scenarios, never for the aggregates.
+    text: Option<String>,
 }
 
 struct ToolRow {
@@ -585,7 +663,11 @@ fn load(conn: &Connection, sessions: Vec<ScopedSession>, now_ms: i64) -> Result<
 
     let reply_sql = format!(
         "SELECT m.session_id, m.time_created, {done}, coalesce({model_a}, {model_b}),
-            {input}, {output}, {reasoning}, {cread}, {cwrite}, {cost}, {finish}, {error}, {mode}, {plan}
+            {input}, {output}, {reasoning}, {cread}, {cwrite}, {cost}, {finish}, {error}, {mode}, {plan},
+            (SELECT group_concat(t, char(10)) FROM (
+                SELECT substr({text}, 1, {cap}) AS t FROM part AS p WHERE p.message_id = m.id
+                  AND {ptype} = 'text' AND coalesce({psyn}, 0) = 0
+                ORDER BY p.time_created, p.id))
          FROM message AS m
          WHERE m.session_id IN (SELECT value FROM json_each(?1)) AND m.time_created <= ?2
            AND {role} = 'assistant'
@@ -604,6 +686,10 @@ fn load(conn: &Connection, sessions: Vec<ScopedSession>, now_ms: i64) -> Result<
         mode = jx("m.data", "$.mode"),
         plan = jx("m.data", "$.planEnabled"),
         role = jx("m.data", "$.role"),
+        text = jx("p.data", "$.text"),
+        ptype = jx("p.data", "$.type"),
+        psyn = jx("p.data", "$.synthetic"),
+        cap = REPLY_TEXT_CAP,
     );
     {
         let mut statement = conn.prepare(&reply_sql).map_err(schema_prepare_error)?;
@@ -633,6 +719,7 @@ fn load(conn: &Connection, sessions: Vec<ScopedSession>, now_ms: i64) -> Result<
                 cost: num(9)?.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
                 failed: error.is_some() || matches!(finish.as_deref(), Some("failed" | "error")),
                 finish,
+                text: row.get::<_, Option<String>>(14).map_err(database_error)?.filter(|t| !t.trim().is_empty()),
                 yolo: row
                     .get::<_, Option<String>>(12)
                     .map_err(database_error)?
@@ -973,122 +1060,71 @@ fn flow_score(a: &Analysis, session: usize) -> Option<(u32, &'static str)> {
 
 // ---------- rules ----------
 
-struct Rule {
-    id: &'static str,
+pub(crate) struct Rule {
+    pub(crate) id: &'static str,
+    /// Where the threshold came from; see docs/scoring-standard.md section 3.
+    source: &'static str,
     group: &'static str,
-    title: &'static str,
+    pub(crate) title: &'static str,
     threshold: &'static str,
     fix: &'static str,
     example: Option<&'static str>,
 }
 
-const RULES: &[Rule] = &[
-    Rule { id: "lazy-prompting", group: "prompt", title: "提示过短", threshold: "短于 30 字符（中文 1 字按 2 计）的提示超过 30%，样本多于 10 条", fix: "一句话说清目标、范围和完成标准，避免让 AI 猜。", example: Some("把「修一下」改成：「修复登录页提交后不跳转的问题。只改 LoginForm.tsx，修好后跑 npm test 确认通过。」") },
-    Rule { id: "caps-lock", group: "prompt", title: "全大写喊话", threshold: "英文字母九成以上为大写，至少 1 次", fix: "强调用明确的约束句，而不是大写或感叹号。", example: Some("把「DON'T TOUCH THE DB」改成：「不要修改数据库结构，只改前端。」") },
-    Rule { id: "frustration-signals", group: "prompt", title: "情绪化追问", threshold: "带「又错」「到底」「!!」等的提示至少 2 次", fix: "情绪升高时先停下，告诉 AI 观察到的错误现象、期望结果和已试过的办法。", example: Some("把「怎么又错了！！」改成：「运行后仍报 TypeError: x is undefined（第 42 行）。期望返回空数组；上次改动只动了 parse 函数。」") },
-    Rule { id: "profanity", group: "prompt", title: "提示中有粗话", threshold: "至少 1 次", fix: "粗话不会提升结果，把注意力放回可验证的问题描述。", example: None },
-    Rule { id: "low-constraint-usage", group: "prompt", title: "缺少约束", threshold: "40 字符以上的提示中含约束词（只、不要、必须、至少…）的不到 8%，样本至少 30 条", fix: "写清不能动什么、必须保留什么、做到什么程度算完成。", example: Some("补一句：「只改 api 目录；不要新增依赖；保持现有接口不变；完成后列出改动文件。」") },
-    Rule { id: "no-spec-structure", group: "prompt", title: "开场缺少结构", threshold: "3 轮以上的对话中，首条提示无分点、标题或「目标/验收」等标签的超过 85%，至少 5 个对话", fix: "多轮任务的第一条用「目标 / 背景 / 约束 / 验收」分点写。", example: Some("目标：给导出功能加 CSV 格式\n背景：现有只支持 xlsx\n约束：不改现有按钮位置\n验收：导出的 CSV 能被 Excel 正确打开") },
-    Rule { id: "no-spec-driven-development", group: "prompt", title: "很少按方案文档推进", threshold: "3 轮以上的对话中，开场引用方案/需求文档或使用计划模式的不到 20%，至少 5 个对话", fix: "复杂任务先写或让 AI 起草一份方案文档，确认后再让它按文档实现。", example: None },
-    Rule { id: "repeated-prompts", group: "prompt", title: "重复相同的提示", threshold: "同一类提示出现 3 次以上；超过 20 条为高", fix: "把反复使用的提示存进模板库或做成技能，下次直接复用。", example: None },
-    Rule { id: "verbose-output", group: "prompt", title: "短问题换来超长回答", threshold: "200 字符以内的提示得到单次超过 5000 个输出 token 的占比超过 10%，样本多于 10 条", fix: "需要简答时说明长度或格式，例如「三句话以内」「只给命令」。", example: None },
-    Rule { id: "verbose-prompt-no-compression", group: "prompt", title: "长提示里客套话多", threshold: "800 字符以上且有 2 个以上「麻烦/帮我/一下/就是」等虚词的超过 20%，次数超过 15", fix: "长提示删掉客套和口头语，保留事实、约束和验收标准。", example: None },
-    Rule { id: "no-file-context", group: "prompt", title: "很少给出文件上下文", threshold: "既没附文件、也没提到路径或文件名的提示超过 70%，样本多于 10 条", fix: "点名相关文件或附上文件，AI 就不用自己猜在哪里改。", example: Some("补一句：「相关代码在 src/coach/CoachView.tsx 的 Trend 组件。」") },
-    Rule { id: "excessive-file-context", group: "prompt", title: "一次塞入过多文件", threshold: "单条提示附 30 个以上文件，至少 10 次", fix: "只附和本次改动直接相关的文件，其余让 AI 按需搜索。", example: None },
-    Rule { id: "agent-mode-for-asks", group: "prompt", title: "简单问答占用了智能体", threshold: "80 字符以内、没调用工具也没改文件的提示超过 15%，次数多于 10", fix: "纯问答用侧边对话或更轻的模型，智能体留给需要读写文件的任务。", example: None },
-    Rule { id: "context-engineering-gaps", group: "prompt", title: "上下文工程有缺口", threshold: "提示至少 30 条；子代理、技能、MCP 工具、文件引用（≥10%）、说明文件（≥5%）中缺 2 项及以上；缺 4 项为高", fix: "按缺口补齐：写 AGENTS.md 说明项目约定，把重复流程做成技能，大任务交给子代理。", example: None },
-    Rule { id: "low-markdown-ratio", group: "prompt", title: "代码多、文档少", threshold: "AI 写入 100 行以上代码的项目中，Markdown 行数不到代码的 5%", fix: "让 AI 在实现后同步更新 README 或设计说明，下次对话可直接引用。", example: None },
-    Rule { id: "abandon-sessions", group: "hygiene", title: "单轮即弃的对话多", threshold: "只有 1 轮的对话超过 40%，对话多于 10 个", fix: "相关的小问题放在同一个对话里追问，或在新对话开头写清上下文。", example: None },
-    Rule { id: "mega-sessions", group: "hygiene", title: "超长对话", threshold: "单个对话 50 轮以上", fix: "一个对话聚焦一个目标；完成阶段后让 AI 写交接摘要，再开新对话。", example: None },
-    Rule { id: "high-cancellation", group: "hygiene", title: "频繁中断回答", threshold: "被中断的轮次超过 15%，至少 10 轮", fix: "多次打断说明开始时信息不足；先把目标和限制说完整再发送。", example: None },
-    Rule { id: "late-night-coding", group: "hygiene", title: "深夜工作", threshold: "0–4 点发出的提示超过 10 条", fix: "深夜判断力下降，复杂改动留到白天并让 AI 先列计划。", example: None },
-    Rule { id: "weekend-overwork", group: "hygiene", title: "周末工作偏多", threshold: "周末提示超过 25% 且多于 20 条", fix: "注意休息节奏，周末适合整理文档和复盘而非大改。", example: None },
-    Rule { id: "slow-responses", group: "hygiene", title: "首字响应慢", threshold: "首个 token 超过 30 秒的轮次多于 5 次", fix: "考虑换更快的模型或降低推理档位，长上下文先压缩。", example: None },
-    Rule { id: "runaway-agent-loops", group: "hygiene", title: "智能体陷入长循环", threshold: "单轮调用 40 个以上工具，至少 3 次（ZCode 智能体按 40 调整，原规则为 15）", fix: "给出明确的停止条件和验收命令，让 AI 卡住时先汇报而不是反复尝试。", example: Some("补一句：「如果两次尝试仍失败，停止并告诉我卡在哪里。」") },
-    Rule { id: "broken-flow-state", group: "hygiene", title: "专注被打断", threshold: "3 轮以上的对话中，心流得分为浅层或碎片化的超过 60%，至少 5 个；超过 80% 为高", fix: "一次只推进一个任务，减少在多个对话间来回切换。", example: None },
-    Rule { id: "copy-paste-blindness", group: "review", title: "大段代码未要求验证", threshold: "AI 写入 50 行以上代码后，既没有运行命令验证，后续提示也没提测试/检查，至少 3 个对话", fix: "代码生成后让 AI 运行测试或自查，并亲自看关键改动。", example: Some("「改完后运行 npm test，并列出你没覆盖到的边界情况。」") },
-    Rule { id: "speed-accept", group: "review", title: "秒接受大段改动", threshold: "AI 写入 20 行以上后 15 秒内就发下一条，至少 5 次", fix: "大改动先看 diff 或让 AI 总结改了什么，再继续。", example: None },
-    Rule { id: "vibe-coding", group: "review", title: "凭感觉写代码", threshold: "对话写入 100 行以上代码、提示不超过 5 条且首条无结构，至少 3 个对话", fix: "先写验收标准和约束，再让 AI 实现。", example: None },
-    Rule { id: "tunnel-vision", group: "review", title: "长期只盯一个项目", threshold: "至少 3 个项目时，最多的项目占 95% 以上提示且不少于 50 条", fix: "定期抽时间整理其他项目的待办，避免遗忘。", example: None },
-    Rule { id: "yolo-mode", group: "review", title: "几乎全程自动执行", threshold: "自动执行（yolo）模式的回复超过 90%，至少 15 次", fix: "涉及删除、部署或数据库的任务切到需要确认的模式。", example: None },
-    Rule { id: "model-overreliance", group: "tools", title: "过度依赖单一模型", threshold: "最常用模型超过 80% 且用过的模型少于 3 个，回复多于 10 次", fix: "简单任务试试更快更便宜的模型，难题再用强模型。", example: None },
-    Rule { id: "reasoning-effort-overuse", group: "tools", title: "推理档位偏高", threshold: "high/max/xhigh 档超过 50%，已知档位的提示多于 20 条", fix: "日常改动用中低档，复杂设计或排错再提高。", example: None },
-    Rule { id: "premium-waste", group: "tools", title: "简单问题用了高推理档", threshold: "50 字符以内、没产生代码却用 high 以上档位的提示多于 10 条（ZCode 无模型价位分级，按推理档位判断）", fix: "简短问答临时降低推理档位。", example: None },
-    Rule { id: "cache-hit-starvation", group: "tools", title: "缓存命中率低", threshold: "输入 5000 token 以上的回复多于 20 次，缓存读取不到 10%", fix: "保持对话前段稳定、少改系统提示，长对话更容易命中缓存。", example: None },
-    Rule { id: "mcp-tool-bloat", group: "tools", title: "单个对话用的工具过多", threshold: "单个对话用了 40 种以上工具，至少 3 个对话", fix: "停用不相关的 MCP 服务，工具越少，选择越准。", example: None },
-    Rule { id: "no-plan-mode", group: "tools", title: "没用过计划模式", threshold: "提示至少 30 条、三成以上会动手改，却从未进入计划模式", fix: "多文件或不熟悉的改动，先让 AI 进入计划模式给方案。", example: None },
-    Rule { id: "no-skills", group: "tools", title: "没用过技能", threshold: "提示多于 50 条且从未调用技能", fix: "把反复出现的流程写成技能，下次一句话触发。", example: None },
-    Rule { id: "no-custom-instructions", group: "tools", title: "很少带项目说明文件", threshold: "提示多于 20 条，带 AGENTS.md/CLAUDE.md 的对话不到 5%", fix: "在项目根目录写 AGENTS.md，记录约定、命令和禁区。", example: None },
-    Rule { id: "compaction-storms", group: "context", title: "上下文反复压缩", threshold: "单个对话压缩 4 次以上", fix: "长任务分阶段，阶段结束让 AI 写摘要后开新对话。", example: None },
-    Rule { id: "context-overflow", group: "context", title: "上下文溢出", threshold: "出现超出上下文或输出被截断的轮次", fix: "缩小一次处理的范围，避免整段粘贴大文件或长日志。", example: None },
-    Rule { id: "runaway-context-growth", group: "context", title: "上下文持续膨胀", threshold: "8 轮以上的对话，末轮输入比首轮增长 80% 以上且超过 5 万 token", fix: "及时开新对话，只带上必要的摘要和文件。", example: None },
-];
-
-/// Upstream rules that ZCode's session store cannot evaluate.
-const UNSUPPORTED: &[(&str, &str, &str, &str)] = &[
-    (
-        "instruction-bloat",
-        "prompt",
-        "说明文件过长",
-        "会话库里无法单独取出说明文件的大小",
-    ),
-    (
-        "session-drift",
-        "hygiene",
-        "对话主题漂移",
-        "没有工作类型分类数据",
-    ),
-    (
-        "auto-approve-terminal",
-        "review",
-        "终端命令自动批准",
-        "ZCode 没有逐条记录命令的批准方式，相近情况见「几乎全程自动执行」",
-    ),
-    (
-        "no-devcontainer",
-        "review",
-        "没有隔离环境",
-        "会话库没有容器或沙箱信息",
-    ),
-    (
-        "no-language-exploration",
-        "review",
-        "很久没接触新语言",
-        "需要至少 4 周的按周统计，复盘窗口最长 30 天",
-    ),
-    (
-        "agentic-no-tools",
-        "tools",
-        "智能体没用工具",
-        "ZCode 每轮都是智能体模式，已并入「简单问答占用了智能体」",
-    ),
-    (
-        "auto-avoidance",
-        "tools",
-        "不用自动选模型",
-        "ZCode 没有自动选模型的记录",
-    ),
-    (
-        "no-slash-commands",
-        "tools",
-        "很少用斜杠命令",
-        "会话库没有记录斜杠命令",
-    ),
-    (
-        "premium-for-lookup-questions",
-        "tools",
-        "强模型查简单资料",
-        "没有模型价位分级，相近情况见「简单问题用了高推理档」",
-    ),
+pub(crate) const RULES: &[Rule] = &[
+    // ---- task: did you give the model what it cannot see ----
+    Rule { id: "no-spec-driven-development", source: "upstream_changed", group: "task", title: "很少按方案推进", threshold: "3 轮以上的对话中，开场引用方案/需求文档或使用计划模式的不到 30%，至少 5 个对话", fix: "复杂任务先写或让 AI 起草一份方案文档，确认后再让它按文档实现。", example: None },
+    Rule { id: "vague-bug-report", source: "uncalibrated", group: "task", title: "问题只给现象不给判据", threshold: "提到报错/失败/异常的提示至少 5 条，其中既没有错误原文、也没有期望结果的超过 60%", fix: "说清三件事：看到了什么现象、期望的结果是什么、什么叫修好了。", example: Some("把「又报错了」改成：「运行 npm test 时 parse 函数抛 TypeError: x is undefined（第 42 行）。期望返回空数组。修好的标准是 npm test 全绿。」") },
+    Rule { id: "lazy-prompting", source: "upstream_default", group: "task", title: "动手任务提示过短", threshold: "动手改代码的轮次里，短于 30 字符（中文 1 字按 2 计）的提示超过 30%，样本多于 10 条", fix: "一句话说清目标、范围和完成标准，避免让 AI 猜。", example: Some("把「修一下」改成：「修复登录页提交后不跳转的问题。只改 LoginForm.tsx，修好后跑 npm test 确认通过。」") },
+    Rule { id: "excessive-file-context", source: "upstream_default", group: "task", title: "一次塞入过多文件", threshold: "单条提示附 30 个以上文件，至少 10 次", fix: "只附和本次改动直接相关的文件，其余让 AI 按需搜索。", example: None },
+    Rule { id: "no-file-context", source: "upstream_default", group: "task", title: "很少给出文件上下文", threshold: "既没附文件、也没提到路径或文件名的提示超过 70%，样本多于 10 条", fix: "点名相关文件或附上文件，AI 就不用自己猜在哪里改。", example: Some("补一句：「相关代码在 src/coach/CoachView.tsx 的 Trend 组件。」") },
+    Rule { id: "repeated-prompts", source: "upstream_default", group: "task", title: "跨对话重复相同的提示", threshold: "同一类提示出现在 2 个以上不同对话，且总计 3 次以上；超过 20 条为高", fix: "把反复使用的提示存进模板库或做成技能，下次直接复用。", example: None },
+    // ---- verify: who proves the work is done ----
+    Rule { id: "no-verification", source: "upstream_changed", group: "verify", title: "写完代码没有检查", threshold: "写入 20 行以上代码后，到下一轮提示前既没有运行命令验证、提示里也没提测试/检查，至少 3 个对话；10 个以上为高", fix: "代码生成后让 AI 运行测试或自查，并亲自看关键改动。", example: Some("「改完后运行 npm test，并列出你没覆盖到的边界情况。」") },
+    Rule { id: "speed-accept", source: "upstream_default", group: "verify", title: "秒接受大段改动", threshold: "AI 写入 20 行以上后 15 秒内就发下一条，至少 5 次", fix: "大改动先看 diff 或让 AI 总结改了什么，再继续。", example: None },
+    Rule { id: "vibe-coding", source: "upstream_changed", group: "verify", title: "凭感觉写代码", threshold: "对话写入 100 行以上代码、提示不超过 5 条且全程没有规划，至少 3 个对话", fix: "先写验收标准和约束，再让 AI 实现。", example: None },
+    Rule { id: "yolo-mode", source: "upstream_default", group: "verify", title: "几乎全程自动执行", threshold: "自动执行（yolo）模式的回复超过 90%，至少 15 次", fix: "删除、部署、数据库这类撤不回的操作，切到需要确认的模式。", example: None },
+    Rule { id: "blind-recancel", source: "uncalibrated", group: "verify", title: "中断后不说明就重发", threshold: "被中断的轮次中，下一条提示既不是纠正方向也不是补充信息的超过 50%，至少 5 次；超过 80% 为高", fix: "中断后先说清哪里不对或要补充什么，再让 AI 继续。", example: Some("把直接重发改成：「停，方向不对。我只要改登录页，不要动注册流程。」") },
+    Rule { id: "runaway-agent-loops", source: "upstream_changed", group: "verify", title: "智能体陷入长循环", threshold: "单轮调用 40 个以上工具，至少 3 次", fix: "给出明确的停止条件和验收命令，让 AI 卡住时先汇报而不是反复尝试。", example: Some("补一句：「如果两次尝试仍失败，停止并告诉我卡在哪里。」") },
+    Rule { id: "context-overflow", source: "plugin_own", group: "verify", title: "上下文溢出", threshold: "出现超出上下文或输出被截断的轮次；5 轮以上为高", fix: "缩小一次处理的范围，避免整段粘贴大文件或长日志。", example: None },
+    // ---- rules: did you write down what you corrected ----
+    Rule { id: "no-custom-instructions", source: "upstream_default", group: "rules", title: "很少带项目说明文件", threshold: "提示多于 20 条，带 AGENTS.md/CLAUDE.md 的对话不到 5%", fix: "在项目根目录写 AGENTS.md，记录约定、命令和禁区。", example: None },
+    Rule { id: "repeat-corrections", source: "official_partial", group: "rules", title: "同一件事反复纠正", threshold: "同一对话内，含纠正词的提示连续出现 3 次以上，至少 3 个对话；6 个以上为高", fix: "同一件事纠正两次还没对，就把要求写进 AGENTS.md，而不是再纠正第三次。", example: Some("在 AGENTS.md 里加一条：「测试文件必须放在 __tests__ 目录，不要和源码同目录。」") },
+    Rule { id: "stale-session", source: "official_partial", group: "rules", title: "纠正多次仍不对还不换对话", threshold: "同一对话内连续 3 条以上纠正提示后仍继续追发，至少 3 个对话", fix: "纠正两次仍不对，开新对话，用一条新提示带上你学到的信息。", example: None },
+    Rule { id: "context-engineering-gaps", source: "upstream_changed", group: "rules", title: "上下文工程有缺口", threshold: "提示至少 30 条；子代理、技能、MCP 工具、说明文件中缺 2 项及以上；全缺为高", fix: "按缺口补齐：写 AGENTS.md 说明项目约定，把重复流程做成技能，大任务交给子代理。", example: None },
+    Rule { id: "mcp-tool-bloat", source: "upstream_default", group: "rules", title: "单个对话用的工具过多", threshold: "单个对话用了 40 种以上工具，至少 3 个对话", fix: "停用不相关的 MCP 服务，工具越少，选择越准。", example: None },
+    // ---- session: one conversation, one thing ----
+    Rule { id: "abandon-sessions", source: "upstream_default", group: "session", title: "单轮即弃的对话多", threshold: "只有 1 轮的对话超过 40%，对话多于 10 个", fix: "相关的小问题放在同一个对话里追问，或在新对话开头写清上下文。", example: None },
+    Rule { id: "mega-sessions", source: "upstream_default", group: "session", title: "超长对话", threshold: "单个对话 50 轮以上；3 个以上为高", fix: "一个对话聚焦一个目标；完成阶段后让 AI 写交接摘要，再开新对话。", example: None },
+    Rule { id: "compaction-storms", source: "plugin_own", group: "session", title: "上下文反复压缩", threshold: "单个对话压缩 4 次以上；3 个以上为高", fix: "长任务分阶段，阶段结束让 AI 写摘要后开新对话。", example: None },
+    Rule { id: "runaway-context-growth", source: "plugin_own", group: "session", title: "上下文持续膨胀", threshold: "8 轮以上的对话，末轮输入比首轮增长 80% 以上且超过 5 万 token", fix: "及时开新对话，只带上必要的摘要和文件。", example: None },
+    Rule { id: "agent-mode-for-asks", source: "upstream_changed", group: "session", title: "连续短问占用智能体", threshold: "连续 3 条以上都是 80 字符以内、没调用工具也没改文件的提示，出现 5 段以上；10 段以上为高", fix: "纯问答用侧边对话或更轻的模型，智能体留给需要读写文件的任务。", example: None },
+    Rule { id: "broken-flow-state", source: "upstream_default", group: "session", title: "专注被打断", threshold: "3 轮以上的对话中，心流得分为浅层或碎片化的超过 60%，至少 5 个；超过 80% 为高", fix: "一次只推进一个任务，减少在多个对话间来回切换。", example: None },
+    Rule { id: "frustration-signals", source: "upstream_default", group: "session", title: "情绪化追问", threshold: "带「又错」「到底」「!!」等的提示至少 2 次", fix: "情绪升高时先停下，告诉 AI 观察到的错误现象、期望结果和已试过的办法。", example: Some("把「怎么又错了！！」改成：「运行后仍报 TypeError: x is undefined（第 42 行）。期望返回空数组；上次改动只动了 parse 函数。」") },
+    Rule { id: "profanity", source: "upstream_default", group: "session", title: "提示中有粗话", threshold: "至少 1 次", fix: "粗话不会提升结果，把注意力放回可验证的问题描述。", example: None },
+    Rule { id: "verbose-output", source: "upstream_default", group: "session", title: "短问题换来超长回答", threshold: "200 字符以内的提示得到单次超过 5000 个输出 token 的占比超过 10%，样本多于 10 条", fix: "需要简答时说明长度或格式，例如「三句话以内」「只给命令」。", example: None },
 ];
 
 const GROUPS: &[(&str, &str)] = &[
-    ("prompt", "提示词质量"),
-    ("hygiene", "会话习惯"),
-    ("review", "代码把关"),
-    ("tools", "工具与模型"),
-    ("context", "上下文管理"),
+    ("task", "任务交代"),
+    ("verify", "验证闭环"),
+    ("rules", "规则沉淀"),
+    ("session", "会话节奏"),
 ];
+
+const CODE_EXT: &[&str] = &[
+    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "java", "kt", "c", "cc", "cpp", "h",
+    "hpp", "cs", "swift", "rb", "php", "vue", "svelte", "css", "scss", "html", "sql", "sh", "ps1",
+    "lua", "dart",
+];
+
+fn extension(path: &str) -> Option<String> {
+    let name = path.rsplit(['/', '\\']).next()?;
+    let (_, ext) = name.rsplit_once('.')?;
+    let ext = ext.to_ascii_lowercase();
+    (!ext.is_empty() && ext.len() <= 8 && ext.chars().all(|c| c.is_ascii_alphanumeric()))
+        .then_some(ext)
+}
 
 fn rule(id: &str) -> &'static Rule {
     RULES.iter().find(|r| r.id == id).expect("known rule")
@@ -1107,7 +1143,7 @@ enum Outcome {
 fn finding(id: &'static str, outcome: Outcome) -> Finding {
     let rule = rule(id);
     let base_severity = match rule.group {
-        "context" | "review" => "medium",
+        "verify" | "rules" => "medium",
         _ => "low",
     };
     let (status, severity, metric, evidence) = match outcome {
@@ -1138,6 +1174,7 @@ fn finding(id: &'static str, outcome: Outcome) -> Finding {
         severity,
         metric,
         threshold: rule.threshold,
+        source: rule.source,
         fix: rule.fix,
         example: rule.example,
         evidence,
@@ -1197,207 +1234,105 @@ fn evaluate(a: &Analysis, clusters: &[(String, Vec<usize>)], usage: &UsageStats)
         all.iter().copied().filter(|&i| f(i)).collect()
     };
     let eff = |i: usize| effective_len(&data.prompts[i].text);
-
-    let lazy = pick(&|i| {
-        let e = eff(i);
-        e > 0 && e < 30
-    });
-    out.push(rate_rule("lazy-prompting", "短提示", &lazy, n, 0.3, 11, a));
-    out.push(count_rule(
-        "caps-lock",
-        "全大写",
-        &pick(&|i| eff(i) >= 10 && is_shouting(&data.prompts[i].text)),
-        1,
-        a,
-    ));
-    out.push(count_rule(
-        "frustration-signals",
-        "情绪化提示",
-        &pick(&|i| is_frustrated(&data.prompts[i].text)),
-        2,
-        a,
-    ));
-    out.push(count_rule(
-        "profanity",
-        "含粗话",
-        &pick(&|i| is_profane(&data.prompts[i].text)),
-        1,
-        a,
-    ));
-
-    let substantial = pick(&|i| eff(i) >= 40);
-    let constrained = substantial
-        .iter()
-        .filter(|&&i| has_constraint(&data.prompts[i].text))
-        .count() as u64;
-    {
-        let share = ratio(constrained, substantial.len() as u64);
-        let metric = format!(
-            "含约束 {}/{}（{}）",
-            constrained,
-            substantial.len(),
-            pct(share)
-        );
-        out.push(if substantial.len() < 30 {
-            finding("low-constraint-usage", Outcome::Insufficient(metric))
-        } else if share < 0.08 {
-            let missing: Vec<usize> = substantial
-                .iter()
-                .copied()
-                .filter(|&i| !has_constraint(&data.prompts[i].text))
-                .collect();
-            finding(
-                "low-constraint-usage",
-                Outcome::Triggered {
-                    high: share < 0.03,
-                    metric,
-                    evidence: a.evidence(missing),
-                },
-            )
-        } else {
-            finding("low-constraint-usage", Outcome::Passed(metric))
-        });
-    }
-
+    let session_count = data.sessions.len() as u64;
     let multi: Vec<usize> = (0..data.sessions.len())
         .filter(|&s| a.by_session[s].len() >= 3)
         .collect();
+    // A session planned if its opening prompt names a spec, or plan mode was ever on.
+    let planned = |s: usize| {
+        mentions_spec(&a.prompt(a.by_session[s][0]).text)
+            || data.replies.iter().any(|r| r.session == s && r.plan)
+            || data
+                .tools
+                .iter()
+                .any(|t| t.session == s && t.name.ends_with("planmode"))
+    };
+    let used = |f: &dyn Fn(&str) -> bool| data.tools.iter().any(|t| f(&t.name));
+    let sessions_with_instructions = data.instructions.iter().filter(|&&b| b).count() as u64;
+    let instruction_share = ratio(sessions_with_instructions, session_count);
+
+    // ---------- task ----------
     {
         let unstructured: Vec<usize> = multi
             .iter()
             .copied()
-            .filter(|&s| !is_structured(&a.prompt(a.by_session[s][0]).text))
+            .filter(|&s| !planned(s))
             .collect();
         let share = ratio(unstructured.len() as u64, multi.len() as u64);
         let metric = format!(
-            "首条无结构 {}/{}（{}）",
-            unstructured.len(),
+            "按方案推进 {}/{}（{}）",
+            multi.len() - unstructured.len(),
             multi.len(),
-            pct(share)
+            pct(1.0 - share)
         );
         out.push(if multi.len() < 5 {
-            finding("no-spec-structure", Outcome::Insufficient(metric))
-        } else if share > 0.85 {
-            finding(
-                "no-spec-structure",
-                Outcome::Triggered {
-                    high: share > 0.95,
-                    metric,
-                    evidence: a.session_evidence(unstructured),
-                },
-            )
-        } else {
-            finding("no-spec-structure", Outcome::Passed(metric))
-        });
-        let planned = |s: usize| {
-            mentions_spec(&a.prompt(a.by_session[s][0]).text)
-                || data.replies.iter().any(|r| r.session == s && r.plan)
-                || data
-                    .tools
-                    .iter()
-                    .any(|t| t.session == s && t.name.ends_with("planmode"))
-        };
-        let spec = multi.iter().filter(|&&s| planned(s)).count() as u64;
-        let share = ratio(spec, multi.len() as u64);
-        let metric = format!("按方案推进 {}/{}（{}）", spec, multi.len(), pct(share));
-        out.push(if multi.len() < 5 {
             finding("no-spec-driven-development", Outcome::Insufficient(metric))
-        } else if share < 0.2 {
-            let missing: Vec<usize> = multi.iter().copied().filter(|&s| !planned(s)).collect();
+        } else if share > 0.7 {
             finding(
                 "no-spec-driven-development",
                 Outcome::Triggered {
-                    high: false,
+                    high: share > 0.85,
                     metric,
-                    evidence: a.session_evidence(missing),
+                    evidence: a.session_evidence(unstructured),
                 },
             )
         } else {
             finding("no-spec-driven-development", Outcome::Passed(metric))
         });
     }
-
     {
-        let repeated: Vec<usize> = clusters
+        let bugs = pick(&|i| is_bug_report(&data.prompts[i].text));
+        let vague: Vec<usize> = bugs
             .iter()
-            .flat_map(|(_, list)| list.iter().copied())
+            .copied()
+            .filter(|&i| {
+                let t = &data.prompts[i].text;
+                !has_error_text(t) && !has_expected(t)
+            })
             .collect();
-        let metric = format!("{} 类重复提示，共 {} 条", clusters.len(), repeated.len());
-        out.push(if clusters.is_empty() {
-            finding("repeated-prompts", Outcome::Passed(metric))
-        } else {
-            finding(
-                "repeated-prompts",
-                Outcome::Triggered {
-                    high: repeated.len() > 20,
-                    metric,
-                    evidence: a.evidence(clusters.iter().filter_map(|(_, l)| l.last().copied())),
-                },
-            )
-        });
-    }
-
-    let short_known = pick(&|i| {
-        let e = eff(i);
-        e > 0 && e < 200 && a.turns[i].end.is_some()
-    });
-    let verbose = short_known
-        .iter()
-        .copied()
-        .filter(|&i| a.turns[i].max_output > 5000)
-        .collect::<Vec<_>>();
-    out.push(rate_rule(
-        "verbose-output",
-        "超长回答",
-        &verbose,
-        short_known.len() as u64,
-        0.1,
-        11,
-        a,
-    ));
-
-    let long = pick(&|i| eff(i) >= 800);
-    let padded: Vec<usize> = long
-        .iter()
-        .copied()
-        .filter(|&i| filler_count(&data.prompts[i].text) >= 2)
-        .collect();
-    {
-        let share = ratio(padded.len() as u64, long.len() as u64);
+        let share = ratio(vague.len() as u64, bugs.len() as u64);
         let metric = format!(
-            "客套较多的长提示 {}/{}（{}）",
-            padded.len(),
-            long.len(),
+            "没给判据的问题描述 {}/{}（{}）",
+            vague.len(),
+            bugs.len(),
             pct(share)
         );
-        out.push(if padded.len() > 15 && share > 0.2 {
+        out.push(if bugs.len() < 5 {
+            finding("vague-bug-report", Outcome::Insufficient(metric))
+        } else if share > 0.6 {
             finding(
-                "verbose-prompt-no-compression",
+                "vague-bug-report",
                 Outcome::Triggered {
-                    high: false,
+                    high: share > 0.8,
                     metric,
-                    evidence: a.evidence(padded),
+                    evidence: a.evidence(vague),
                 },
             )
         } else {
-            finding("verbose-prompt-no-compression", Outcome::Passed(metric))
+            finding("vague-bug-report", Outcome::Passed(metric))
         });
     }
-
-    let no_context = pick(&|i| {
-        data.prompts[i].files == 0
-            && !mentions_files(&data.prompts[i].text)
-            && a.turns[i].added == 0
-    });
-    out.push(rate_rule(
-        "no-file-context",
-        "没给文件上下文",
-        &no_context,
-        n,
-        0.7,
-        11,
-        a,
-    ));
+    {
+        // Only turns that touched files need a real brief; a one-line question does not.
+        let action = pick(&|i| a.turns[i].action);
+        let lazy: Vec<usize> = action
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let e = eff(i);
+                e > 0 && e < 30
+            })
+            .collect();
+        out.push(rate_rule(
+            "lazy-prompting",
+            "动手轮次里的短提示",
+            &lazy,
+            action.len() as u64,
+            0.3,
+            11,
+            a,
+        ));
+    }
     out.push(count_rule(
         "excessive-file-context",
         "附 30 个以上文件",
@@ -1405,34 +1340,315 @@ fn evaluate(a: &Analysis, clusters: &[(String, Vec<usize>)], usage: &UsageStats)
         10,
         a,
     ));
-    let asks = pick(&|i| {
-        let e = eff(i);
-        e > 0 && e < 80 && a.turns[i].tools == 0 && !a.turns[i].cancelled
-    });
     {
-        let share = ratio(asks.len() as u64, n);
-        let metric = format!("简单问答 {}/{}（{}）", asks.len(), n, pct(share));
-        out.push(if asks.len() > 10 && share > 0.15 {
+        let no_context = pick(&|i| {
+            data.prompts[i].files == 0
+                && !mentions_files(&data.prompts[i].text)
+                && a.turns[i].added == 0
+        });
+        out.push(rate_rule(
+            "no-file-context",
+            "没给文件上下文",
+            &no_context,
+            n,
+            0.7,
+            11,
+            a,
+        ));
+    }
+    {
+        // Only repeats that span more than one conversation count; repeating inside one
+        // conversation is usually a normal follow-up.
+        let cross: Vec<&(String, Vec<usize>)> = clusters
+            .iter()
+            .filter(|(_, l)| {
+                l.iter()
+                    .map(|&i| data.prompts[i].session)
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    >= 2
+            })
+            .collect();
+        let repeated: Vec<usize> = cross
+            .iter()
+            .flat_map(|(_, list)| list.iter().copied())
+            .collect();
+        let sessions = cross
+            .iter()
+            .flat_map(|(_, l)| l.iter().map(|&i| data.prompts[i].session))
+            .collect::<BTreeSet<_>>()
+            .len();
+        let metric = format!(
+            "跨对话重复提示 {} 类，共 {} 条，涉及 {} 个对话",
+            cross.len(),
+            repeated.len(),
+            sessions
+        );
+        out.push(if cross.is_empty() {
+            finding("repeated-prompts", Outcome::Passed(metric))
+        } else {
             finding(
-                "agent-mode-for-asks",
+                "repeated-prompts",
                 Outcome::Triggered {
-                    high: share > 0.4,
+                    high: repeated.len() > 20,
                     metric,
-                    evidence: a.evidence(asks),
+                    evidence: a.evidence(cross.iter().filter_map(|(_, l)| l.last().copied())),
                 },
             )
-        } else {
-            finding("agent-mode-for-asks", Outcome::Passed(metric))
         });
     }
 
-    let used = |f: &dyn Fn(&str) -> bool| data.tools.iter().any(|t| f(&t.name));
-    let sessions_with_instructions = data.instructions.iter().filter(|&&b| b).count() as u64;
-    let instruction_share = ratio(sessions_with_instructions, data.sessions.len() as u64);
+    // ---------- verify ----------
     {
-        let file_refs =
-            pick(&|i| data.prompts[i].files > 0 || mentions_files(&data.prompts[i].text)).len()
-                as u64;
+        let blind: Vec<usize> = (0..data.sessions.len())
+            .filter(|&s| {
+                let list = &a.by_session[s];
+                if list.len() < 2 {
+                    return false;
+                }
+                let Some(pos) = list.iter().position(|&i| a.turns[i].added >= 20) else {
+                    return false;
+                };
+                // ZCode agents often test on their own; a later shell run counts as verification.
+                let since = a.prompt(list[pos]).at;
+                let ran_checks = data.tools.iter().any(|t| {
+                    t.session == s
+                        && t.at > since
+                        && matches!(t.name.as_str(), "bash" | "powershell")
+                });
+                !ran_checks
+                    && !list[pos + 1..]
+                        .iter()
+                        .any(|&i| asks_verification(&a.prompt(i).text))
+                    && !asks_verification(&a.prompt(list[pos]).text)
+            })
+            .collect();
+        let metric = format!("写完没检查的对话 {} 个", blind.len());
+        out.push(if blind.len() >= 3 {
+            finding(
+                "no-verification",
+                Outcome::Triggered {
+                    high: blind.len() >= 10,
+                    metric,
+                    evidence: a.session_evidence(blind),
+                },
+            )
+        } else {
+            finding("no-verification", Outcome::Passed(metric))
+        });
+    }
+    out.push(count_rule(
+        "speed-accept",
+        "大段改动后 15 秒内继续",
+        &pick(&|i| {
+            a.turns[i].added >= 20
+                && a.turn_gap_after(i)
+                    .is_some_and(|g| (0..=15_000).contains(&g))
+        }),
+        5,
+        a,
+    ));
+    {
+        let vibe: Vec<usize> = (0..data.sessions.len())
+            .filter(|&s| {
+                let list = &a.by_session[s];
+                !list.is_empty()
+                    && list.len() <= 5
+                    && list.iter().map(|&i| a.turns[i].added).sum::<u64>() >= 100
+                    && !planned(s)
+            })
+            .collect();
+        let metric = format!("凭感觉写代码的对话 {} 个", vibe.len());
+        out.push(if vibe.len() >= 3 {
+            finding(
+                "vibe-coding",
+                Outcome::Triggered {
+                    high: vibe.len() >= 10,
+                    metric,
+                    evidence: a.session_evidence(vibe),
+                },
+            )
+        } else {
+            finding("vibe-coding", Outcome::Passed(metric))
+        });
+    }
+    {
+        let yolo = data.replies.iter().filter(|r| r.yolo).count() as u64;
+        let total = data.replies.len() as u64;
+        let share = ratio(yolo, total);
+        let metric = format!("自动执行 {}/{}（{}）", yolo, total, pct(share));
+        out.push(if total < 15 {
+            finding("yolo-mode", Outcome::Insufficient(metric))
+        } else if share > 0.9 {
+            finding(
+                "yolo-mode",
+                Outcome::Triggered {
+                    high: false,
+                    metric,
+                    evidence: Vec::new(),
+                },
+            )
+        } else {
+            finding("yolo-mode", Outcome::Passed(metric))
+        });
+    }
+    {
+        // An interrupt is fine; re-sending right after without saying what to change is not.
+        let tracked: Vec<usize> = pick(&|i| a.turns[i].cancelled);
+        let blind: Vec<usize> = tracked
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let list = &a.by_session[a.prompt(i).session];
+                let Some(pos) = list.iter().position(|&p| p == i) else {
+                    return false;
+                };
+                let Some(&next) = list.get(pos + 1) else {
+                    return false;
+                };
+                !has_redirect(&a.prompt(next).text)
+            })
+            .collect();
+        let share = ratio(blind.len() as u64, tracked.len() as u64);
+        let metric = format!(
+            "中断后没说明就重发 {}/{}（{}）",
+            blind.len(),
+            tracked.len(),
+            pct(share)
+        );
+        out.push(if tracked.len() < 5 {
+            finding("blind-recancel", Outcome::Insufficient(metric))
+        } else if share > 0.5 {
+            finding(
+                "blind-recancel",
+                Outcome::Triggered {
+                    high: share > 0.8,
+                    metric,
+                    evidence: a.evidence(blind),
+                },
+            )
+        } else {
+            finding("blind-recancel", Outcome::Passed(metric))
+        });
+    }
+    out.push(count_rule(
+        "runaway-agent-loops",
+        "单轮 40 个以上工具",
+        &pick(&|i| a.turns[i].tools >= 40),
+        3,
+        a,
+    ));
+    {
+        let overflow = pick(&|i| a.turns[i].exceeded);
+        let metric = format!("溢出或截断 {} 轮", overflow.len());
+        out.push(if overflow.is_empty() {
+            finding("context-overflow", Outcome::Passed(metric))
+        } else {
+            finding(
+                "context-overflow",
+                Outcome::Triggered {
+                    high: overflow.len() >= 5,
+                    metric,
+                    evidence: a.evidence(overflow),
+                },
+            )
+        });
+    }
+
+    // ---------- rules ----------
+    {
+        let metric = format!(
+            "带说明文件的对话 {}/{}（{}）",
+            sessions_with_instructions,
+            session_count,
+            pct(instruction_share)
+        );
+        out.push(if n <= 20 {
+            finding("no-custom-instructions", Outcome::Insufficient(metric))
+        } else if instruction_share < 0.05 {
+            finding(
+                "no-custom-instructions",
+                Outcome::Triggered {
+                    high: false,
+                    metric,
+                    evidence: Vec::new(),
+                },
+            )
+        } else {
+            finding("no-custom-instructions", Outcome::Passed(metric))
+        });
+    }
+    {
+        // Count runs of >= 3 consecutive correcting prompts inside one conversation.
+        let runs = |min_run: usize| -> Vec<usize> {
+            (0..data.sessions.len())
+                .filter(|&s| {
+                    let mut run = 0usize;
+                    for &i in &a.by_session[s] {
+                        run = if has_correction(&a.prompt(i).text) {
+                            run + 1
+                        } else {
+                            0
+                        };
+                        if run >= min_run {
+                            return true;
+                        }
+                    }
+                    false
+                })
+                .collect()
+        };
+        let three = runs(3);
+        let metric = format!("连续 3 条以上纠正提示的对话 {} 个", three.len());
+        out.push(if three.len() >= 3 {
+            finding(
+                "repeat-corrections",
+                Outcome::Triggered {
+                    high: three.len() >= 6,
+                    metric,
+                    evidence: a.session_evidence(three),
+                },
+            )
+        } else {
+            finding("repeat-corrections", Outcome::Passed(metric))
+        });
+        // Same, but the conversation went on after the run instead of starting over.
+        let stale: Vec<usize> = (0..data.sessions.len())
+            .filter(|&s| {
+                let list = &a.by_session[s];
+                let mut run = 0usize;
+                let mut stale = false;
+                for &i in list {
+                    run = if has_correction(&a.prompt(i).text) {
+                        run + 1
+                    } else {
+                        0
+                    };
+                    if run >= 3 {
+                        stale = true;
+                    }
+                    if stale && !has_correction(&a.prompt(i).text) {
+                        return true;
+                    }
+                }
+                false
+            })
+            .collect();
+        let metric = format!("纠正多次仍继续追发的对话 {} 个", stale.len());
+        out.push(if stale.len() >= 3 {
+            finding(
+                "stale-session",
+                Outcome::Triggered {
+                    high: false,
+                    metric,
+                    evidence: a.session_evidence(stale),
+                },
+            )
+        } else {
+            finding("stale-session", Outcome::Passed(metric))
+        });
+    }
+    {
         let mut gaps = Vec::new();
         if !used(&|n| n == "agent" || n == "task") {
             gaps.push("子代理");
@@ -1443,14 +1659,11 @@ fn evaluate(a: &Analysis, clusters: &[(String, Vec<usize>)], usage: &UsageStats)
         if !used(&|n| n.starts_with("mcp__") || n.starts_with("mcp_")) {
             gaps.push("MCP 工具");
         }
-        if ratio(file_refs, n) < 0.1 {
-            gaps.push("文件引用");
-        }
         if instruction_share < 0.05 {
             gaps.push("说明文件");
         }
         let metric = if gaps.is_empty() {
-            "五项都有使用".to_owned()
+            "四项都有使用".to_owned()
         } else {
             format!("缺少：{}", gaps.join("、"))
         };
@@ -1469,52 +1682,34 @@ fn evaluate(a: &Analysis, clusters: &[(String, Vec<usize>)], usage: &UsageStats)
             finding("context-engineering-gaps", Outcome::Passed(metric))
         });
     }
-
     {
-        let mut per_project: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
-        for tool in &data.tools {
-            let Some(ext) = tool.file.as_deref().and_then(extension) else {
-                continue;
-            };
-            let entry = per_project
-                .entry(data.sessions[tool.session].project.as_str())
-                .or_default();
-            if ext == "md" || ext == "mdx" {
-                entry.0 += tool.added
-            } else if CODE_EXT.contains(&ext.as_str()) {
-                entry.1 += tool.added
-            }
-        }
-        let eligible: Vec<_> = per_project
-            .values()
-            .filter(|(_, code)| *code >= 100)
+        let bloated: Vec<usize> = (0..data.sessions.len())
+            .filter(|&s| {
+                data.tools
+                    .iter()
+                    .filter(|t| t.session == s)
+                    .map(|t| t.name.as_str())
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    > 40
+            })
             .collect();
-        let low = eligible
-            .iter()
-            .filter(|(md, code)| (*md as f64) < *code as f64 * 0.05)
-            .count();
-        let (md, code) = eligible
-            .iter()
-            .fold((0, 0), |acc, (m, c)| (acc.0 + m, acc.1 + c));
-        let metric = format!("{} 个项目文档偏少；文档 {} 行 / 代码 {} 行", low, md, code);
-        out.push(if eligible.is_empty() {
-            finding("low-markdown-ratio", Outcome::Insufficient(metric))
-        } else if low > 0 {
+        let metric = format!("工具种类超过 40 的对话 {} 个", bloated.len());
+        out.push(if bloated.len() >= 3 {
             finding(
-                "low-markdown-ratio",
+                "mcp-tool-bloat",
                 Outcome::Triggered {
-                    high: (md as f64) < code as f64 * 0.02,
+                    high: false,
                     metric,
-                    evidence: Vec::new(),
+                    evidence: a.session_evidence(bloated),
                 },
             )
         } else {
-            finding("low-markdown-ratio", Outcome::Passed(metric))
+            finding("mcp-tool-bloat", Outcome::Passed(metric))
         });
     }
 
-    // Session hygiene
-    let session_count = data.sessions.len() as u64;
+    // ---------- session ----------
     {
         let single: Vec<usize> = (0..data.sessions.len())
             .filter(|&s| a.by_session[s].len() == 1)
@@ -1558,418 +1753,6 @@ fn evaluate(a: &Analysis, clusters: &[(String, Vec<usize>)], usage: &UsageStats)
         });
     }
     {
-        let tracked: Vec<usize> = pick(&|i| a.turns[i].end.is_some() || a.turns[i].cancelled);
-        let cancelled: Vec<usize> = tracked
-            .iter()
-            .copied()
-            .filter(|&i| a.turns[i].cancelled)
-            .collect();
-        out.push(rate_rule(
-            "high-cancellation",
-            "被中断",
-            &cancelled,
-            tracked.len() as u64,
-            0.15,
-            10,
-            a,
-        ));
-    }
-    let hour = |i: usize| local_time(data.prompts[i].at).map(|t| t.hour());
-    let late = pick(&|i| hour(i).is_some_and(|h| h <= 4));
-    out.push(count_rule(
-        "late-night-coding",
-        "0–4 点的提示",
-        &late,
-        11,
-        a,
-    ));
-    {
-        let weekend = pick(&|i| {
-            local_time(data.prompts[i].at).is_some_and(|t| t.weekday().number_from_monday() >= 6)
-        });
-        let share = ratio(weekend.len() as u64, n);
-        let metric = format!("周末提示 {}/{}（{}）", weekend.len(), n, pct(share));
-        out.push(if weekend.len() > 20 && share > 0.25 {
-            finding(
-                "weekend-overwork",
-                Outcome::Triggered {
-                    high: share > 0.4,
-                    metric,
-                    evidence: a.evidence(weekend),
-                },
-            )
-        } else {
-            finding("weekend-overwork", Outcome::Passed(metric))
-        });
-    }
-    {
-        let measured = pick(&|i| a.turns[i].first_token.is_some());
-        let slow: Vec<usize> = measured
-            .iter()
-            .copied()
-            .filter(|&i| a.turns[i].first_token.unwrap_or(0) > 30_000)
-            .collect();
-        let metric = format!("首字超过 30 秒 {}/{} 轮", slow.len(), measured.len());
-        out.push(if measured.is_empty() {
-            finding("slow-responses", Outcome::Insufficient(metric))
-        } else if slow.len() > 5 {
-            finding(
-                "slow-responses",
-                Outcome::Triggered {
-                    high: slow.len() > 20,
-                    metric,
-                    evidence: a.evidence(slow),
-                },
-            )
-        } else {
-            finding("slow-responses", Outcome::Passed(metric))
-        });
-    }
-    out.push(count_rule(
-        "runaway-agent-loops",
-        "单轮 40 个以上工具",
-        &pick(&|i| a.turns[i].tools >= 40),
-        3,
-        a,
-    ));
-    {
-        let scored: Vec<(usize, u32)> = multi
-            .iter()
-            .filter_map(|&s| flow_score(a, s).map(|(score, _)| (s, score)))
-            .collect();
-        let low: Vec<usize> = scored
-            .iter()
-            .filter(|(_, score)| *score < 45)
-            .map(|(s, _)| *s)
-            .collect();
-        let share = ratio(low.len() as u64, scored.len() as u64);
-        let metric = format!(
-            "浅层或碎片化 {}/{}（{}）",
-            low.len(),
-            scored.len(),
-            pct(share)
-        );
-        out.push(if scored.len() < 5 {
-            finding("broken-flow-state", Outcome::Insufficient(metric))
-        } else if share > 0.6 {
-            finding(
-                "broken-flow-state",
-                Outcome::Triggered {
-                    high: share > 0.8,
-                    metric,
-                    evidence: a.session_evidence(low),
-                },
-            )
-        } else {
-            finding("broken-flow-state", Outcome::Passed(metric))
-        });
-    }
-
-    // Code review
-    {
-        let blind: Vec<usize> = (0..data.sessions.len())
-            .filter(|&s| {
-                let list = &a.by_session[s];
-                if list.len() < 2 {
-                    return false;
-                }
-                let Some(pos) = list.iter().position(|&i| a.turns[i].added >= 50) else {
-                    return false;
-                };
-                // ZCode agents often test on their own; a later shell run counts as verification.
-                let since = a.prompt(list[pos]).at;
-                let ran_checks = data.tools.iter().any(|t| {
-                    t.session == s
-                        && t.at > since
-                        && matches!(t.name.as_str(), "bash" | "powershell")
-                });
-                !ran_checks
-                    && !list[pos + 1..]
-                        .iter()
-                        .any(|&i| asks_verification(&a.prompt(i).text))
-                    && !asks_verification(&a.prompt(list[pos]).text)
-            })
-            .collect();
-        let metric = format!("未要求验证的对话 {} 个", blind.len());
-        out.push(if blind.len() >= 3 {
-            finding(
-                "copy-paste-blindness",
-                Outcome::Triggered {
-                    high: blind.len() >= 10,
-                    metric,
-                    evidence: a.session_evidence(blind),
-                },
-            )
-        } else {
-            finding("copy-paste-blindness", Outcome::Passed(metric))
-        });
-    }
-    out.push(count_rule(
-        "speed-accept",
-        "大段改动后 15 秒内继续",
-        &pick(&|i| {
-            a.turns[i].added >= 20
-                && a.turn_gap_after(i)
-                    .is_some_and(|g| (0..=15_000).contains(&g))
-        }),
-        5,
-        a,
-    ));
-    {
-        let vibe: Vec<usize> = (0..data.sessions.len())
-            .filter(|&s| {
-                let list = &a.by_session[s];
-                !list.is_empty()
-                    && list.len() <= 5
-                    && list.iter().map(|&i| a.turns[i].added).sum::<u64>() >= 100
-                    && !is_structured(&a.prompt(list[0]).text)
-            })
-            .collect();
-        let metric = format!("凭感觉写代码的对话 {} 个", vibe.len());
-        out.push(if vibe.len() >= 3 {
-            finding(
-                "vibe-coding",
-                Outcome::Triggered {
-                    high: vibe.len() >= 10,
-                    metric,
-                    evidence: a.session_evidence(vibe),
-                },
-            )
-        } else {
-            finding("vibe-coding", Outcome::Passed(metric))
-        });
-    }
-    {
-        let mut per_project: BTreeMap<&str, u64> = BTreeMap::new();
-        for prompt in &data.prompts {
-            *per_project
-                .entry(data.sessions[prompt.session].project.as_str())
-                .or_default() += 1;
-        }
-        let top = per_project.values().copied().max().unwrap_or(0);
-        let share = ratio(top, n);
-        let metric = format!("{} 个项目，最多的占 {}", per_project.len(), pct(share));
-        out.push(if per_project.len() < 3 {
-            finding("tunnel-vision", Outcome::Insufficient(metric))
-        } else if share > 0.95 && top >= 50 {
-            finding(
-                "tunnel-vision",
-                Outcome::Triggered {
-                    high: false,
-                    metric,
-                    evidence: Vec::new(),
-                },
-            )
-        } else {
-            finding("tunnel-vision", Outcome::Passed(metric))
-        });
-    }
-    {
-        let yolo = data.replies.iter().filter(|r| r.yolo).count() as u64;
-        let total = data.replies.len() as u64;
-        let share = ratio(yolo, total);
-        let metric = format!("自动执行 {}/{}（{}）", yolo, total, pct(share));
-        out.push(if total < 15 {
-            finding("yolo-mode", Outcome::Insufficient(metric))
-        } else if share > 0.9 {
-            finding(
-                "yolo-mode",
-                Outcome::Triggered {
-                    high: false,
-                    metric,
-                    evidence: Vec::new(),
-                },
-            )
-        } else {
-            finding("yolo-mode", Outcome::Passed(metric))
-        });
-    }
-
-    // Tools and models
-    {
-        let total = usage.replies;
-        let top = usage.models.first().map(|m| m.replies).unwrap_or(0);
-        let share = ratio(top, total);
-        let name = usage
-            .models
-            .first()
-            .map(|m| m.name.as_str())
-            .unwrap_or("无");
-        let metric = format!(
-            "{} 占 {}，共用过 {} 个模型",
-            name,
-            pct(share),
-            usage.models.len()
-        );
-        out.push(if total <= 10 {
-            finding("model-overreliance", Outcome::Insufficient(metric))
-        } else if share > 0.8 && usage.models.len() < 3 {
-            finding(
-                "model-overreliance",
-                Outcome::Triggered {
-                    high: false,
-                    metric,
-                    evidence: Vec::new(),
-                },
-            )
-        } else {
-            finding("model-overreliance", Outcome::Passed(metric))
-        });
-    }
-    let high_effort = |i: usize| {
-        matches!(
-            data.prompts[i].variant.as_deref(),
-            Some("high" | "max" | "xhigh")
-        )
-    };
-    {
-        let known = pick(&|i| {
-            data.prompts[i]
-                .variant
-                .as_deref()
-                .is_some_and(|v| !matches!(v, "enabled" | "disabled"))
-        });
-        let high: Vec<usize> = known.iter().copied().filter(|&i| high_effort(i)).collect();
-        out.push(rate_rule(
-            "reasoning-effort-overuse",
-            "高推理档",
-            &high,
-            known.len() as u64,
-            0.5,
-            21,
-            a,
-        ));
-    }
-    out.push(count_rule(
-        "premium-waste",
-        "简单问题用高档",
-        &pick(&|i| {
-            let e = eff(i);
-            e > 0 && e < 50 && a.turns[i].added == 0 && high_effort(i)
-        }),
-        11,
-        a,
-    ));
-    {
-        let big: Vec<&Reply> = data
-            .replies
-            .iter()
-            .filter(|r| r.input.max(r.cache_read) >= 5000)
-            .collect();
-        let read: u64 = big.iter().map(|r| r.cache_read).sum();
-        let base: u64 = big
-            .iter()
-            .map(|r| r.input.max(r.cache_read) + r.cache_write)
-            .sum();
-        let share = ratio(read, base);
-        let metric = format!("大输入回复 {} 次，缓存读取 {}", big.len(), pct(share));
-        out.push(if big.len() <= 20 {
-            finding("cache-hit-starvation", Outcome::Insufficient(metric))
-        } else if share < 0.1 {
-            finding(
-                "cache-hit-starvation",
-                Outcome::Triggered {
-                    high: share < 0.03,
-                    metric,
-                    evidence: Vec::new(),
-                },
-            )
-        } else {
-            finding("cache-hit-starvation", Outcome::Passed(metric))
-        });
-    }
-    {
-        let bloated: Vec<usize> = (0..data.sessions.len())
-            .filter(|&s| {
-                data.tools
-                    .iter()
-                    .filter(|t| t.session == s)
-                    .map(|t| t.name.as_str())
-                    .collect::<BTreeSet<_>>()
-                    .len()
-                    > 40
-            })
-            .collect();
-        let metric = format!("工具种类超过 40 的对话 {} 个", bloated.len());
-        out.push(if bloated.len() >= 3 {
-            finding(
-                "mcp-tool-bloat",
-                Outcome::Triggered {
-                    high: false,
-                    metric,
-                    evidence: a.session_evidence(bloated),
-                },
-            )
-        } else {
-            finding("mcp-tool-bloat", Outcome::Passed(metric))
-        });
-    }
-    {
-        let agentic = pick(&|i| a.turns[i].action).len() as u64;
-        let planned = data.replies.iter().any(|r| r.plan) || used(&|n| n.ends_with("planmode"));
-        let metric = format!(
-            "动手改的轮次 {}，计划模式{}",
-            pct(ratio(agentic, n)),
-            if planned { "用过" } else { "未用过" }
-        );
-        out.push(if n < 30 {
-            finding("no-plan-mode", Outcome::Insufficient(metric))
-        } else if !planned && ratio(agentic, n) >= 0.3 {
-            finding(
-                "no-plan-mode",
-                Outcome::Triggered {
-                    high: false,
-                    metric,
-                    evidence: Vec::new(),
-                },
-            )
-        } else {
-            finding("no-plan-mode", Outcome::Passed(metric))
-        });
-    }
-    {
-        let skills = data.tools.iter().filter(|t| t.name == "skill").count();
-        let metric = format!("技能调用 {} 次", skills);
-        out.push(if n <= 50 {
-            finding("no-skills", Outcome::Insufficient(metric))
-        } else if skills == 0 {
-            finding(
-                "no-skills",
-                Outcome::Triggered {
-                    high: false,
-                    metric,
-                    evidence: Vec::new(),
-                },
-            )
-        } else {
-            finding("no-skills", Outcome::Passed(metric))
-        });
-    }
-    {
-        let metric = format!(
-            "带说明文件的对话 {}/{}（{}）",
-            sessions_with_instructions,
-            session_count,
-            pct(instruction_share)
-        );
-        out.push(if n <= 20 {
-            finding("no-custom-instructions", Outcome::Insufficient(metric))
-        } else if instruction_share < 0.05 {
-            finding(
-                "no-custom-instructions",
-                Outcome::Triggered {
-                    high: false,
-                    metric,
-                    evidence: Vec::new(),
-                },
-            )
-        } else {
-            finding("no-custom-instructions", Outcome::Passed(metric))
-        });
-    }
-
-    // Context management
-    {
         let storms: Vec<usize> = (0..data.sessions.len())
             .filter(|&s| data.compactions[s] >= 4)
             .collect();
@@ -1987,22 +1770,6 @@ fn evaluate(a: &Analysis, clusters: &[(String, Vec<usize>)], usage: &UsageStats)
                     high: storms.len() >= 3,
                     metric,
                     evidence: a.session_evidence(storms),
-                },
-            )
-        });
-    }
-    {
-        let overflow = pick(&|i| a.turns[i].exceeded);
-        let metric = format!("溢出或截断 {} 轮", overflow.len());
-        out.push(if overflow.is_empty() {
-            finding("context-overflow", Outcome::Passed(metric))
-        } else {
-            finding(
-                "context-overflow",
-                Outcome::Triggered {
-                    high: overflow.len() >= 5,
-                    metric,
-                    evidence: a.evidence(overflow),
                 },
             )
         });
@@ -2035,43 +1802,118 @@ fn evaluate(a: &Analysis, clusters: &[(String, Vec<usize>)], usage: &UsageStats)
             finding(
                 "runaway-context-growth",
                 Outcome::Triggered {
-                    high: growing.len() >= 3,
+                    high: false,
                     metric,
                     evidence: a.session_evidence(growing),
                 },
             )
         });
     }
-
-    for (id, group, title, reason) in UNSUPPORTED {
-        out.push(Finding {
-            id,
-            group,
-            title,
-            status: "unsupported",
-            severity: "none",
-            metric: (*reason).to_owned(),
-            threshold: "",
-            fix: "",
-            example: None,
-            evidence: Vec::new(),
+    {
+        // Only a run of >= 3 trivial questions in a row counts; one short ask is normal.
+        let is_ask = |i: usize| {
+            let e = eff(i);
+            e > 0 && e < 80 && a.turns[i].tools == 0 && !a.turns[i].cancelled
+        };
+        let runs = (0..data.sessions.len())
+            .map(|s| {
+                let mut runs = 0usize;
+                let mut run = 0usize;
+                for &i in &a.by_session[s] {
+                    run = if is_ask(i) { run + 1 } else { 0 };
+                    if run == 3 {
+                        runs += 1;
+                    }
+                }
+                runs
+            })
+            .sum::<usize>();
+        let metric = format!("连续 3 条以上的零工具短问 {} 段", runs);
+        out.push(if runs >= 5 {
+            finding(
+                "agent-mode-for-asks",
+                Outcome::Triggered {
+                    high: runs >= 10,
+                    metric,
+                    evidence: Vec::new(),
+                },
+            )
+        } else {
+            finding("agent-mode-for-asks", Outcome::Passed(metric))
         });
     }
+    {
+        let scored: Vec<(usize, u32)> = multi
+            .iter()
+            .filter_map(|&s| flow_score(a, s).map(|(score, _)| (s, score)))
+            .collect();
+        let low: Vec<usize> = scored
+            .iter()
+            .filter(|(_, score)| *score < 45)
+            .map(|(s, _)| *s)
+            .collect();
+        let share = ratio(low.len() as u64, scored.len() as u64);
+        let metric = format!(
+            "浅层或碎片化 {}/{}（{}）",
+            low.len(),
+            scored.len(),
+            pct(share)
+        );
+        out.push(if scored.len() < 5 {
+            finding("broken-flow-state", Outcome::Insufficient(metric))
+        } else if share > 0.6 {
+            finding(
+                "broken-flow-state",
+                Outcome::Triggered {
+                    high: share > 0.8,
+                    metric,
+                    evidence: a.session_evidence(low),
+                },
+            )
+        } else {
+            finding("broken-flow-state", Outcome::Passed(metric))
+        });
+    }
+    out.push(count_rule(
+        "frustration-signals",
+        "情绪化提示",
+        &pick(&|i| {
+            is_frustrated(&data.prompts[i].text)
+                || (eff(i) >= 10 && is_shouting(&data.prompts[i].text))
+        }),
+        2,
+        a,
+    ));
+    out.push(count_rule(
+        "profanity",
+        "含粗话",
+        &pick(&|i| is_profane(&data.prompts[i].text)),
+        1,
+        a,
+    ));
+    {
+        let short_known = pick(&|i| {
+            let e = eff(i);
+            e > 0 && e < 200 && a.turns[i].end.is_some()
+        });
+        let verbose = short_known
+            .iter()
+            .copied()
+            .filter(|&i| a.turns[i].max_output > 5000)
+            .collect::<Vec<_>>();
+        out.push(rate_rule(
+            "verbose-output",
+            "超长回答",
+            &verbose,
+            short_known.len() as u64,
+            0.1,
+            11,
+            a,
+        ));
+    }
+
+    debug_assert_eq!(out.len(), RULES.len(), "every rule must produce one finding");
     out
-}
-
-const CODE_EXT: &[&str] = &[
-    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "java", "kt", "c", "cc", "cpp", "h",
-    "hpp", "cs", "swift", "rb", "php", "vue", "svelte", "css", "scss", "html", "sql", "sh", "ps1",
-    "lua", "dart",
-];
-
-fn extension(path: &str) -> Option<String> {
-    let name = path.rsplit(['/', '\\']).next()?;
-    let (_, ext) = name.rsplit_once('.')?;
-    let ext = ext.to_ascii_lowercase();
-    (!ext.is_empty() && ext.len() <= 8 && ext.chars().all(|c| c.is_ascii_alphanumeric()))
-        .then_some(ext)
 }
 
 fn group_scores(findings: &[Finding]) -> Vec<GroupScore> {
@@ -2086,9 +1928,9 @@ fn group_scores(findings: &[Finding]) -> Vec<GroupScore> {
                 .iter()
                 .filter(|f| f.status == "triggered")
                 .map(|f| match f.severity {
-                    "high" => 25,
-                    "medium" => 12,
-                    _ => 5,
+                    "high" => 12,
+                    "medium" => 7,
+                    _ => 3,
                 })
                 .sum();
             GroupScore {
@@ -2556,6 +2398,173 @@ fn turn_views(a: &Analysis, groups: &[(String, Vec<usize>)]) -> Vec<TurnView> {
     out
 }
 
+/// How many real turns the learn tab may draw on, at most. The AI task sends far fewer.
+pub const SCENARIO_CAP: usize = 16;
+/// Masked prompt excerpt length for a scenario; longer than evidence so the model sees the shape.
+const SCENARIO_PROMPT: usize = 420;
+/// Masked excerpt length for the previous prompt that sets the scene.
+const SCENARIO_BEFORE: usize = 240;
+/// Characters of each reply's text kept in memory; a scenario shows the tail of the last one.
+const REPLY_TEXT_CAP: usize = 1200;
+/// Masked tail of the assistant's last reply that a scenario carries.
+const SCENARIO_REPLY: usize = 600;
+/// Only sessions with this many turns carry enough "what happened next" to learn from.
+const SCENARIO_MIN_TURNS: usize = 2;
+
+/// Picks real turns to practise on. Every turn where the agent actually changed code is a
+/// candidate, because each is a real collaboration the user can redo better; turns where a rule
+/// fired are ranked first since those carry the clearest lesson.
+fn scenarios(a: &Analysis, findings: &[Finding]) -> Vec<Scenario> {
+    let live: BTreeSet<&str> = findings
+        .iter()
+        .filter(|f| f.status == "triggered")
+        .map(|f| f.id)
+        .collect();
+    // (tags, at, index, has a reply to react to)
+    let mut picked: Vec<(Vec<&'static str>, i64, usize, bool)> = Vec::new();
+    for list in &a.by_session {
+        if list.len() < SCENARIO_MIN_TURNS {
+            continue;
+        }
+        for (pos, &i) in list.iter().enumerate() {
+            let prompt = a.prompt(i);
+            let turn = &a.turns[i];
+            if effective_len(&prompt.text) < 20 {
+                continue;
+            }
+            // Pure questions have no collaboration lesson: nothing was asked of the agent.
+            if is_question(&prompt.text) && !turn.action {
+                continue;
+            }
+            let mut tags: Vec<&'static str> = Vec::new();
+            let next = list.get(pos + 1).copied();
+            let redirected = next
+                .map(|n| {
+                    has_correction(&a.prompt(n).text)
+                        || (turn.cancelled && has_redirect(&a.prompt(n).text))
+                })
+                .unwrap_or(false);
+            if redirected {
+                tags.push("repeat-corrections");
+            }
+            if turn.cancelled {
+                tags.push("blind-recancel");
+            }
+            if turn.tools >= 40 {
+                tags.push("runaway-agent-loops");
+            }
+            if is_bug_report(&prompt.text) && !has_error_text(&prompt.text) && !has_expected(&prompt.text)
+            {
+                tags.push("vague-bug-report");
+            }
+            if turn.action && effective_len(&prompt.text) < 30 {
+                tags.push("lazy-prompting");
+            }
+            if effective_len(&prompt.text) >= 80 && !has_constraint(&prompt.text) {
+                tags.push("context-engineering-gaps");
+            }
+            // A tag only matters when its rule is live in this period.
+            tags.retain(|t| live.contains(*t));
+            let has_reply = last_reply(a, prompt.session, prompt.at).is_some();
+            picked.push((tags, prompt.at, i, has_reply));
+        }
+    }
+    // Scenes with an assistant reply to react to first (they alone are complete), then most
+    // tags, then most recent.
+    picked.sort_by(|x, y| {
+        y.3.cmp(&x.3)
+            .then_with(|| y.0.len().cmp(&x.0.len()))
+            .then_with(|| y.1.cmp(&x.1))
+    });
+    // Cap each tag so one dominant rule cannot crowd out the rest of the material.
+    let mut per_tag: HashMap<&str, usize> = HashMap::new();
+    let cap_per_tag = (SCENARIO_CAP / 3).max(3);
+    let mut kept: Vec<(Vec<&'static str>, i64, usize, bool)> = Vec::new();
+    for entry in picked {
+        let dominated = entry.0.iter().any(|t| per_tag.get(*t).copied().unwrap_or(0) >= cap_per_tag);
+        if dominated {
+            continue;
+        }
+        for t in &entry.0 {
+            *per_tag.entry(*t).or_insert(0) += 1;
+        }
+        kept.push(entry);
+        if kept.len() >= SCENARIO_CAP {
+            break;
+        }
+    }
+    kept.into_iter()
+        .map(|(tags, _, i, _)| {
+            let prompt = a.prompt(i);
+            let turn = &a.turns[i];
+            let list = &a.by_session[prompt.session];
+            let pos = list.iter().position(|&p| p == i).unwrap_or(0);
+            let before = pos.checked_sub(1).map(|prev| clip(&a.prompt(list[prev]).text, SCENARIO_BEFORE));
+            let outcome = outcome(turn, pos, list, a);
+            let reply = last_reply(a, prompt.session, prompt.at)
+                .map(|text| clip_tail(&text, SCENARIO_REPLY));
+            Scenario {
+                prompt: clip(&prompt.text, SCENARIO_PROMPT),
+                reply,
+                before,
+                outcome,
+                tags,
+                turn: pos + 1,
+                project: a.data.sessions[prompt.session].project_name.clone(),
+            }
+        })
+        .collect()
+}
+
+/// The assistant's last reply in a conversation before `at`, which is where the work stood
+/// when the user wrote the next prompt. Replies are loaded in time order per session.
+fn last_reply(a: &Analysis, session: usize, at: i64) -> Option<String> {
+    let replies = &a.data.replies;
+    let first = replies.partition_point(|r| r.session < session);
+    let last = replies.partition_point(|r| r.session <= session);
+    replies[first..last]
+        .iter()
+        .rev()
+        .find(|r| r.at < at)
+        .and_then(|r| r.text.clone())
+}
+
+/// Like `clip` but keeps the end of the text: a reply's conclusion is what the user reacted to.
+fn clip_tail(text: &str, max: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let masked = mask_secrets(&collapsed);
+    let mut chars = masked.chars().collect::<Vec<_>>();
+    if chars.len() > max {
+        let head: String = chars.drain(..chars.len() - max).collect();
+        return format!("…{head}");
+    }
+    chars.into_iter().collect()
+}
+
+/// What the session record shows happened after a prompt, in the terms a learner can act on.
+fn outcome(turn: &TurnAgg, pos: usize, list: &[usize], a: &Analysis) -> String {
+    let minutes = turn.end.map(|e| (e - a.prompt(list[pos]).at) / 60_000);
+    let mut parts: Vec<String> = Vec::new();
+    if turn.cancelled {
+        parts.push("这一轮被中断，没有跑完".into());
+    } else if turn.tools >= 40 {
+        parts.push(format!("AI 调用了 {} 个工具，陷入长循环", turn.tools));
+    } else if turn.tools > 0 {
+        parts.push(format!("AI 调用了 {} 个工具", turn.tools));
+    }
+    if turn.added > 0 {
+        parts.push(format!("写入约 {} 行", turn.added));
+    }
+    if let Some(m) = minutes.filter(|m| *m >= 1) {
+        parts.push(format!("耗时约 {} 分钟", m));
+    }
+    if parts.is_empty() {
+        "AI 只做了回答，没有改代码".into()
+    } else {
+        parts.join("，")
+    }
+}
+
 pub(crate) struct Loaded {
     pub insights: CoachInsights,
 }
@@ -2585,7 +2594,9 @@ pub(crate) fn compute<Tz: TimeZone>(
     let groups = clusters(&data);
     let usage = usage_stats(&analysis);
     let findings = evaluate(&analysis, &groups, &usage);
+    let scenarios = scenarios(&analysis, &findings);
     let insights = CoachInsights {
+        schema_version: 2,
         days,
         project,
         sessions: data.sessions.len() as u64,
@@ -2602,6 +2613,7 @@ pub(crate) fn compute<Tz: TimeZone>(
         conversation,
         findings,
         usage,
+        scenarios,
     };
     Ok(Loaded { insights })
 }
@@ -2708,6 +2720,16 @@ mod tests {
                 )
                 .unwrap();
             id
+        }
+
+        /// Mark the turn opened by `message` (a message id) as cancelled by the user.
+        fn turn_cancelled(&self, session: &str, message: &str, started_at: i64) {
+            self.conn
+                .execute(
+                    "INSERT INTO turn_usage VALUES (?1, ?2, ?3, 'cancelled', ?4, 1, 0, 5000, 40000)",
+                    params![session, format!("t-{message}"), message, started_at],
+                )
+                .unwrap();
         }
 
         fn synthetic(&mut self, session: &str, time: i64, text: &str) {
@@ -2835,8 +2857,10 @@ mod tests {
         ] {
             assert!(!payload.contains(private), "{private}");
         }
-        assert_eq!(ins.findings.len(), RULES.len() + UNSUPPORTED.len());
-        assert_eq!(ins.groups.len(), 5);
+        assert_eq!(ins.findings.len(), RULES.len());
+        assert_eq!(ins.groups.len(), 4);
+        assert_eq!(ins.schema_version, 2);
+        assert_eq!(ins.groups.iter().map(|g| g.id).collect::<Vec<_>>(), ["task", "verify", "rules", "session"]);
     }
 
     #[test]
@@ -2845,7 +2869,9 @@ mod tests {
         for s in 0..12 {
             let sid = format!("s{s}");
             f.session(&sid, &format!("/p/proj{}", s % 3), at(100 - s));
-            f.prompt(&sid, at(100 - s), "修一下");
+            let msg = f.prompt(&sid, at(100 - s), "修一下");
+            // A file edit makes the turn "actionable", which is the denominator for lazy-prompting.
+            f.tool(&sid, &msg, at(100 - s) + 100, "Edit", serde_json::json!({"file_path": "/p/a.ts", "old_string": "x", "new_string": "y"}), "completed");
         }
         let loaded = compute(&f.path, now(), 7, None, None).unwrap();
         let get = |id: &str| {
@@ -2861,9 +2887,142 @@ mod tests {
         assert_eq!(lazy.status, "triggered");
         assert!(!lazy.evidence.is_empty() && lazy.evidence.len() <= 3);
         assert_eq!(get("abandon-sessions").status, "triggered");
+        // 「修一下」 is only 6 effective chars, below fingerprint()'s 15-char floor, so no cluster forms.
         assert_eq!(get("repeated-prompts").status, "passed");
-        assert_eq!(get("low-constraint-usage").status, "insufficient");
-        assert_eq!(get("no-slash-commands").status, "unsupported");
+        // 「修一下」 is not a bug report, so the rule has no sample.
+        assert_eq!(get("vague-bug-report").status, "insufficient");
+        assert_eq!(get("no-verification").status, "passed");
+        // Nothing was cancelled, so blind-recancel has no sample.
+        assert_eq!(get("blind-recancel").status, "insufficient");
+        assert_eq!(get("repeat-corrections").status, "passed");
+        assert_eq!(get("stale-session").status, "passed");
+        assert_eq!(get("agent-mode-for-asks").status, "passed");
+    }
+
+    #[test]
+    fn short_prompt_without_action_is_not_lazy() {
+        // Pure Q&A with one-line prompts is fine; lazy-prompting only looks at turns that touched files.
+        let mut f = Fixture::new();
+        for s in 0..12 {
+            let sid = format!("s{s}");
+            f.session(&sid, "/p/proj", at(100 - s));
+            f.prompt(&sid, at(100 - s), "修一下");
+        }
+        let loaded = compute(&f.path, now(), 7, None, None).unwrap();
+        let lazy = loaded.insights.findings.iter().find(|f| f.id == "lazy-prompting").unwrap();
+        assert_eq!(lazy.status, "insufficient");
+        assert!(lazy.metric.contains("/0"), "{}", lazy.metric);
+    }
+
+    #[test]
+    fn blind_recancel_requires_redirect_word() {
+        let mut f = Fixture::new();
+        for s in 0..6 {
+            let sid = format!("s{s}");
+            f.session(&sid, "/p/proj", at(100 - s));
+            let first = at(100 - s);
+            let opened = f.prompt(&sid, first, "帮我实现登录页");
+            // Cancelled turn, then the user just re-sends without saying what to change.
+            f.prompt(&sid, first + 60_000, "继续");
+            f.turn_cancelled(&sid, &opened, first);
+        }
+        let loaded = compute(&f.path, now(), 7, None, None).unwrap();
+        let rule = loaded.insights.findings.iter().find(|f| f.id == "blind-recancel").unwrap();
+        assert_eq!(rule.status, "triggered", "{}", rule.metric);
+
+        // Same shape, but every re-send says where to go: not triggered.
+        let mut f = Fixture::new();
+        for s in 0..6 {
+            let sid = format!("s{s}");
+            f.session(&sid, "/p/proj", at(100 - s));
+            let first = at(100 - s);
+            let opened = f.prompt(&sid, first, "帮我实现登录页");
+            f.prompt(&sid, first + 60_000, "停，方向不对。我只要改登录页，不要动注册流程。");
+            f.turn_cancelled(&sid, &opened, first);
+        }
+        let loaded = compute(&f.path, now(), 7, None, None).unwrap();
+        let rule = loaded.insights.findings.iter().find(|f| f.id == "blind-recancel").unwrap();
+        assert_eq!(rule.status, "passed", "{}", rule.metric);
+    }
+
+    #[test]
+    fn repeated_prompts_only_count_across_conversations() {
+        // The same prompt three times inside ONE conversation is a normal follow-up, not a repeat.
+        let mut f = Fixture::new();
+        f.session("s1", "/p/proj", at(10));
+        for k in 0..3 {
+            f.prompt("s1", at(10 - k), "给这个函数加上空值检查并补测试");
+        }
+        let loaded = compute(&f.path, now(), 7, None, None).unwrap();
+        let rule = loaded.insights.findings.iter().find(|f| f.id == "repeated-prompts").unwrap();
+        assert_eq!(rule.status, "passed", "{}", rule.metric);
+
+        // Spread over two conversations it counts.
+        let mut f = Fixture::new();
+        f.session("s1", "/p/proj", at(10));
+        f.session("s2", "/p/proj", at(20));
+        f.prompt("s1", at(10), "给这个函数加上空值检查并补测试");
+        f.prompt("s2", at(20), "给这个函数加上空值检查并补测试");
+        f.prompt("s1", at(11), "给这个函数加上空值检查并补测试");
+        let loaded = compute(&f.path, now(), 7, None, None).unwrap();
+        let rule = loaded.insights.findings.iter().find(|f| f.id == "repeated-prompts").unwrap();
+        assert_eq!(rule.status, "triggered", "{}", rule.metric);
+    }
+
+    #[test]
+    fn agent_mode_asks_needs_consecutive_run() {
+        // Three scattered short questions separated by real work: not a run.
+        let mut f = Fixture::new();
+        f.session("s1", "/p/proj", at(10));
+        for k in 0..5 {
+            let t = at(10 - k as i64 * 2);
+            f.prompt("s1", t, "为什么这里用 B 树？");
+            let work = f.prompt("s1", t + 100, "帮我重构 parse 函数并补全错误处理，注意不要改接口签名");
+            f.tool("s1", &work, t + 200, "Edit", serde_json::json!({"file_path": "/p/a.ts", "old_string": "x", "new_string": "y"}), "completed");
+        }
+        let loaded = compute(&f.path, now(), 7, None, None).unwrap();
+        let rule = loaded.insights.findings.iter().find(|f| f.id == "agent-mode-for-asks").unwrap();
+        assert_eq!(rule.status, "passed", "{}", rule.metric);
+
+        // Three in a row, then a real task, five times over: triggered.
+        let mut f = Fixture::new();
+        f.session("s1", "/p/proj", at(100));
+        let mut k = 0i64;
+        for _ in 0..5 {
+            for _ in 0..3 {
+                f.prompt("s1", at(100 - k), "为什么这里用 B 树？");
+                k += 1;
+            }
+            let work = f.prompt("s1", at(100 - k), "帮我重构 parse 函数并补全错误处理，注意不要改接口签名，保持向后兼容");
+            f.tool("s1", &work, at(100 - k) + 100, "Edit", serde_json::json!({"file_path": "/p/a.ts", "old_string": "x", "new_string": "y"}), "completed");
+            k += 1;
+        }
+        let loaded = compute(&f.path, now(), 7, None, None).unwrap();
+        let rule = loaded.insights.findings.iter().find(|f| f.id == "agent-mode-for-asks").unwrap();
+        assert_eq!(rule.status, "triggered", "{}", rule.metric);
+    }
+
+    #[test]
+    fn vague_bug_report_needs_error_text_or_expectation() {
+        let mut f = Fixture::new();
+        for s in 0..5 {
+            let sid = format!("s{s}");
+            f.session(&sid, "/p/proj", at(100 - s));
+            f.prompt(&sid, at(100 - s), "又报错了");
+        }
+        let loaded = compute(&f.path, now(), 7, None, None).unwrap();
+        let rule = loaded.insights.findings.iter().find(|f| f.id == "vague-bug-report").unwrap();
+        assert_eq!(rule.status, "triggered", "{}", rule.metric);
+
+        let mut f = Fixture::new();
+        for s in 0..5 {
+            let sid = format!("s{s}");
+            f.session(&sid, "/p/proj", at(100 - s));
+            f.prompt(&sid, at(100 - s), "运行 npm test 时 parse 抛 TypeError: x is undefined。期望返回空数组。");
+        }
+        let loaded = compute(&f.path, now(), 7, None, None).unwrap();
+        let rule = loaded.insights.findings.iter().find(|f| f.id == "vague-bug-report").unwrap();
+        assert_eq!(rule.status, "passed", "{}", rule.metric);
     }
 
     #[test]
@@ -2900,6 +3059,27 @@ mod tests {
     }
 
     #[test]
+    fn text_helpers_recognise_chinese_and_english() {
+        assert!(is_bug_report("又报错了"), "chinese bug phrase");
+        assert!(is_bug_report("it fails on login"), "english bug phrase");
+        assert!(is_bug_report("throws TypeError on empty input"), "error class name");
+        assert!(!is_bug_report("修一下"));
+        assert!(has_error_text("TypeError: x is undefined"));
+        assert!(has_expected("期望返回空数组"));
+        assert!(!has_redirect("继续"));
+        assert!(has_redirect("停，方向不对"));
+        assert!(!has_correction("继续"));
+        assert!(has_correction("不对，测试文件放错目录了"));
+        // Follow-ups that re-report the same fault are corrections too.
+        assert!(has_correction("还是报错了"));
+        assert!(has_correction("还是报错 TypeError: x is undefined"));
+        // 「搞错」 is a correction, not a bug report; bare 「错了」 must not be read as one.
+        assert!(!is_bug_report("你搞错了，我要的是升序"));
+        assert!(has_correction("你搞错了，我要的是升序"));
+        assert!(!is_bug_report("等一下，方向错了"));
+    }
+
+    #[test]
     fn masking_hides_common_secrets() {
         let text = "key sk-abcdefghijklmnopqrstuvwx token: abc12345 mail a.b@example.com C:\\Users\\alice\\x Bearer abcdefghijklmnop";
         let masked = mask_secrets(text);
@@ -2914,6 +3094,17 @@ mod tests {
         }
         assert_eq!(effective_len("修复ab"), 6);
         assert!(clip(&"字".repeat(200), 10).ends_with('…'));
+    }
+
+    #[test]
+    fn masking_hides_the_whole_profile_path() {
+        // Later segments under the profile name projects as plainly as the username does, and the
+        // path can butt straight against CJK text with no boundary for \b to find.
+        let masked = mask_secrets("在C:\\Users\\alice\\DeskBox\\小工具 里跑，然后看 D:\\work\\src");
+        assert_eq!(masked, "在%USERPROFILE% 里跑，然后看 D:\\work\\src");
+        assert_eq!(mask_secrets("见 C:/Users/alice/x/y/z.md。"), "见 %USERPROFILE%。");
+        // A path with a space in it is cut at the space; what follows is left alone.
+        assert_eq!(mask_secrets("C:\\Users\\alice\\Oracle VM\\x"), "%USERPROFILE% VM\\x");
     }
 
     #[test]
@@ -2964,7 +3155,7 @@ mod live {
             ins.usage.tool_errors, ins.output.added, ins.clusters.len(), states, triggered,
             ins.groups.iter().map(|g| (g.id, g.score)).collect::<Vec<_>>()
         );
-        for f in ins.findings.iter().filter(|f| f.status != "unsupported") {
+        for f in &ins.findings {
             println!("RULE {} {} {} | {}", f.status, f.severity, f.id, f.metric);
         }
         println!("PROMPTS short={:.2} constraint={:.2} structured={:.2} fileref={:.2} curiosity={:?}/{:?}/{:?} {}",
@@ -2973,6 +3164,6 @@ mod live {
         println!("RHYTHM days={} hours={} streak={} late={:.2} weekend={:.2} flow={:?} median_turn={:?} ttft={:?}",
             ins.rhythm.active_days, ins.rhythm.work_hours, ins.rhythm.streak, ins.rhythm.late_night_share, ins.rhythm.weekend_share,
             ins.rhythm.flow_average, ins.usage.median_turn_ms, ins.usage.median_first_token_ms);
-        assert_eq!(ins.findings.len(), RULES.len() + UNSUPPORTED.len());
+        assert_eq!(ins.findings.len(), RULES.len());
     }
 }

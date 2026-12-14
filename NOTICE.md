@@ -2,12 +2,14 @@
 
 ## Microsoft AI Engineering Coach
 
-The review window's detection rules, thresholds, flow score, Skill Finder fingerprinting and the
-untrusted-data guard text are adapted from Microsoft AI Engineering Coach,
+The review window's detection rules, flow score, Skill Finder fingerprinting and the
+untrusted-data guard text started from Microsoft AI Engineering Coach,
 <https://github.com/microsoft/AI-Engineering-Coach>, commit `e8e2eec51c8cc37ea166a48677efb49f73736a6a`.
 Adapted code lives in `crates/coach-core/src/insights.rs` and `crates/coach-core/src/ai.rs`.
-Thresholds changed for ZCode (Chinese character weighting, agentic turn lengths) are noted next to
-each rule. This project is not affiliated with or endorsed by Microsoft.
+Rules were then reworked against the 2026 vendor guides: some were retired, some reworked, and the
+severity penalties follow the upstream `SEVERITY_PENALTIES` (12/7/3). Which rules came from where,
+and which thresholds are upstream defaults versus uncalibrated, is documented per rule in
+`docs/scoring-standard.md`. This project is not affiliated with or endorsed by Microsoft.
 
 ```
 MIT License

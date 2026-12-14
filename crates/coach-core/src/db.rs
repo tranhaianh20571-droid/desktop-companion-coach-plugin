@@ -290,6 +290,8 @@ pub(crate) struct ScopedSession {
     pub id: String,
     pub conversation: String,
     pub project: String,
+    /// Human-readable workspace name; safe to show, unlike the id.
+    pub project_name: String,
     pub title: String,
 }
 
@@ -340,6 +342,7 @@ pub(crate) fn scoped_sessions<Tz: TimeZone>(
             id,
             conversation: display,
             project: info.id,
+            project_name: info.name,
             title: clean_title(row.get(3).map_err(database_error)?),
         });
     }

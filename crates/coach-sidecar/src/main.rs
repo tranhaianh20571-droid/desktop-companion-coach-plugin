@@ -309,12 +309,13 @@ async fn ai_send(
     if !authorized(&app, &headers) {
         return fail("token_invalid", StatusCode::UNAUTHORIZED);
     }
-    let pending = match app.previews.take(&body.preview_id, &body.keep) {
-        Ok(pending) => pending,
-        Err(error) => return fail(&json_code(&error), StatusCode::BAD_REQUEST),
-    };
+    // Load the model before consuming the preview so a missing model never burns it.
     let model = match llm::load_runtime(&app.data_dir) {
         Ok(model) => model,
+        Err(error) => return fail(&json_code(&error), StatusCode::BAD_REQUEST),
+    };
+    let pending = match app.previews.take(&model, &body.preview_id, &body.keep) {
+        Ok(pending) => pending,
         Err(error) => return fail(&json_code(&error), StatusCode::BAD_REQUEST),
     };
     let job_id = jobs::new_id();
@@ -325,7 +326,7 @@ async fn ai_send(
     let job_for_task = job_id.clone();
     let handle = tokio::spawn(async move {
         app_for_job.jobs.stage(&job_for_task, "requesting");
-        let outcome = ai::send(&model, pending).await;
+        let outcome = ai::send(pending).await;
         let mapped = outcome
             .map(|result| serde_json::to_value(result).unwrap_or(serde_json::Value::Null))
             .map_err(|error| json_code(&error));

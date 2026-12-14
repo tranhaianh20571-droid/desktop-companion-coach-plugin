@@ -30,9 +30,11 @@ export interface Evidence {
   excerpt: string
 }
 
-export type FindingStatus = 'triggered' | 'passed' | 'insufficient' | 'unsupported'
+export type FindingStatus = 'triggered' | 'passed' | 'insufficient'
 export type Severity = 'high' | 'medium' | 'low' | 'none'
-export type RuleGroup = 'prompt' | 'hygiene' | 'review' | 'tools' | 'context'
+export type RuleGroup = 'task' | 'verify' | 'rules' | 'session'
+/** Where a rule's threshold came from. See docs/scoring-standard.md section 3. */
+export type ThresholdSource = 'official_partial' | 'upstream_default' | 'upstream_changed' | 'plugin_own' | 'uncalibrated'
 
 export interface Finding {
   id: string
@@ -42,6 +44,7 @@ export interface Finding {
   severity: Severity
   metric: string
   threshold: string
+  source: ThresholdSource
   fix: string
   example: string | null
   evidence: Evidence[]
@@ -60,6 +63,8 @@ export interface TurnView {
 }
 
 export interface CoachInsights {
+  /** 1 = five groups, penalties 25/12/5; 2 = four groups, 12/7/3. Scores across versions are not comparable. */
+  schemaVersion: number
   days: CoachDays
   project: string | null
   conversation: string | null
@@ -125,6 +130,25 @@ export interface CoachInsights {
   findings: Finding[]
   groups: { id: RuleGroup; name: string; score: number; triggered: number; evaluated: number }[]
   turns: TurnView[]
+  /** Real turns the learn tab builds questions from, most instructive first. */
+  scenarios: Scenario[]
+}
+
+/** A real turn the learn tab can pose a question around. All text is masked. */
+export interface Scenario {
+  prompt: string
+  /** Tail of the assistant's last reply before the prompt: where the work stood. */
+  reply: string | null
+  /** The previous prompt in the same conversation, if any. */
+  before: string | null
+  /** What the record shows happened next: tools, lines, time. */
+  outcome: string
+  /** Rule ids this turn illustrates, all triggered in this period. */
+  tags: string[]
+  /** 1-based position in its conversation. */
+  turn: number
+  /** Workspace name, never the internal id. */
+  project: string
 }
 
 export interface ModelSettings {
@@ -152,11 +176,15 @@ export interface ModelSettingsInput {
 
 export interface ConnectionReport { latencyMs: number; reply: string; model: string }
 
+export type QuizMode = 'choice' | 'blank' | 'mixed'
+export type QuizCount = 3 | 5 | 10
+
 export type AiTask =
   | { kind: 'review'; days: CoachDays; project: string; conversation: string }
   | { kind: 'explain'; days: CoachDays; project: string | null; conversation: string | null; rule: string }
   | { kind: 'skills'; days: CoachDays; project: string | null }
-  | { kind: 'quiz'; days: CoachDays; project: string | null; difficulty: 'easy' | 'medium' | 'hard' }
+  | { kind: 'quiz'; days: CoachDays; project: string | null; difficulty: 'easy' | 'medium' | 'hard'; mode: QuizMode; count: QuizCount }
+  | { kind: 'grade'; questions: { scene: string; ask: string; answer: string }[] }
   | { kind: 'rewrite'; text: string; goal?: string }
 
 export interface PreviewSection { id: string; label: string; text: string; removable: boolean }

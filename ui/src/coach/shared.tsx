@@ -51,6 +51,24 @@ export const bySeverity = (items: Finding[]) =>
 export const groupNameOf = (groups: { id: string; name: string }[], id: string) =>
   groups.find((group) => group.id === id)?.name ?? id
 
+/** Threshold provenance labels. The habit itself has a source; only the number's pedigree varies. */
+export const SOURCE_LABEL: Record<string, string> = {
+  official_partial: '官方原则',
+  upstream_default: '上游默认',
+  upstream_changed: '上游改值',
+  plugin_own: '插件自定',
+  uncalibrated: '未校准',
+}
+export const SOURCE_HINT: Record<string, string> = {
+  official_partial: '原则来自官方指南（如「纠正两次就写下来」），但具体门槛是本插件定的。',
+  upstream_default: '阈值与上游 AI Engineering Coach 的默认值一致。上游没有解释为什么是这个数。',
+  upstream_changed: '上游有默认值，本插件改过。改动是未校准的判断。',
+  plugin_own: '上游没有这条规则，是本插件为 ZCode 新增的。门槛没有依据。',
+  uncalibrated: '本插件新增的规则，门槛没有依据。',
+}
+/** Penalty per severity. Scores are a habit checklist, not a measurement; compare only against yourself. */
+export const SEVERITY_PENALTY: Record<string, number> = { high: 12, medium: 7, low: 3 }
+
 export const str = (value: unknown) => typeof value === 'string' ? value : ''
 export const list = (value: unknown): unknown[] => Array.isArray(value) ? value : []
 export const obj = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
@@ -93,6 +111,12 @@ export function Stat({ label, value, unit, hint, tone }: { label: string; value:
   </div>
 }
 
+/** Shows where a rule's threshold came from. Soft-bordered when the number has no real backing. */
+export function SourceTag({ source, className = '' }: { source: string; className?: string }) {
+  const soft = source === 'uncalibrated' || source === 'plugin_own' || source === 'upstream_changed'
+  return <span className={`coach-src${soft ? ' coach-src--soft' : ''} ${className}`.trim()} title={SOURCE_HINT[source]}>{SOURCE_LABEL[source] ?? source}</span>
+}
+
 export function SectionHead({ title, aside, children }: { title: string; aside?: ReactNode; children?: ReactNode }) {
   return <div className="coach-sec-head">
     <h2>{title}</h2>
@@ -116,7 +140,7 @@ export function HBars({ items, max, label }: { items: HBarItem[]; max?: number; 
   </div>
 }
 
-export function Ring({ label, value, low }: { label: string; value: number; low?: boolean }) {
+export function Ring({ label, value, low, note }: { label: string; value: number; low?: boolean; note?: string }) {
   const percent = Math.max(0, Math.min(100, Math.round(value)))
   return <span className={`coach-ring${low ? ' coach-ring--low' : ''}`} role="img" aria-label={`${label} ${percent}%`}>
     <span className="coach-ring-dial">
@@ -127,6 +151,7 @@ export function Ring({ label, value, low }: { label: string; value: number; low?
       <b>{percent}%</b>
     </span>
     <span className="coach-ring-k">{label}</span>
+    {note && <span className="coach-ring-note">{note}</span>}
   </span>
 }
 

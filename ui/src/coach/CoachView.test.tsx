@@ -38,11 +38,21 @@ const sample: CoachSnapshot = {
   totalToolCalls: 2,
 }
 const lazy: Finding = {
-  id: 'lazy-prompting', group: 'prompt', title: '提示过短', status: 'triggered', severity: 'medium',
-  metric: '短提示 6/10（60%）', threshold: '超过 30%', fix: '说清目标。', example: '把「修一下」改成…',
+  id: 'lazy-prompting', group: 'task', title: '动手任务提示过短', status: 'triggered', severity: 'medium',
+  metric: '动手轮次里的短提示 6/10（60%）', threshold: '超过 30%', source: 'upstream_default', fix: '说清目标。', example: '把「修一下」改成…',
   evidence: [{ conversation: 'second', project: 'sample', title: '排查构建问题', at: Date.UTC(2026, 10, 18), excerpt: '修一下' }],
 }
+const scene: NonNullable<CoachInsights['scenarios']>[number] = {
+  prompt: '不是这个设置页，是桌宠的设置页',
+  reply: '两个页面都可以直接打开：设置页原型 http://127.0.0.1:8241/index.html?view=settings',
+  before: '菜单和设置页面的原型呢',
+  outcome: 'AI 调用了 40 个工具，陷入长循环，写入约 119 行，耗时约 5 分钟',
+  tags: ['lazy-prompting'],
+  turn: 19,
+  project: '桌宠',
+}
 const deep: CoachInsights = {
+  schemaVersion: 2,
   days: 7, project: null, conversation: null, sessions: 3,
   prompts: { count: 10, averageChars: 40, medianChars: 20, buckets: [{ label: '<30', count: 6 }], shortRate: 0.6, constraintRate: 0.1, structuredFirstRate: 0, multiTurnSessions: 1, fileRefRate: 0.2, perSession: 3.3, curiosity: { inquiry: 1, execution: 5, other: 4, inquiryShare: 0.1, tier: 'insufficient' } },
   usage: { replies: 20, inputTokens: 1000, outputTokens: 500, reasoningTokens: 0, cacheReadTokens: 800, cacheWriteTokens: 0, cost: 0, cacheRate: 0.44, models: [{ name: 'm', replies: 20, tokens: 1500, cost: 0 }], compactions: 0, contextExceeded: 0, toolCalls: 2, toolErrors: 0, toolErrorRate: 0, errorTools: [], cancelledTurns: 0, failedReplies: 0, medianFirstTokenMs: 1000, medianTurnMs: 20000 },
@@ -51,13 +61,13 @@ const deep: CoachInsights = {
   clusters: [],
   findings: [lazy, { ...lazy, id: 'profanity', title: '提示中有粗话', status: 'passed', severity: 'none', evidence: [] }],
   groups: [
-    { id: 'prompt', name: '提示词质量', score: 88, triggered: 1, evaluated: 2 },
-    { id: 'hygiene', name: '会话习惯', score: 70, triggered: 0, evaluated: 2 },
-    { id: 'review', name: '代码把关', score: 60, triggered: 0, evaluated: 1 },
-    { id: 'tools', name: '工具与模型', score: 50, triggered: 0, evaluated: 1 },
-    { id: 'context', name: '上下文管理', score: 80, triggered: 0, evaluated: 1 },
+    { id: 'task', name: '任务交代', score: 88, triggered: 1, evaluated: 2 },
+    { id: 'verify', name: '验证闭环', score: 70, triggered: 0, evaluated: 2 },
+    { id: 'rules', name: '规则沉淀', score: 60, triggered: 0, evaluated: 1 },
+    { id: 'session', name: '会话节奏', score: 50, triggered: 0, evaluated: 1 },
   ],
   turns: [],
+  scenarios: [scene],
 }
 const configured = { endpoint: 'https://x/v1', model: 'm', temperature: 0.3, timeoutSecs: 60, useSystemProxy: false, previewBeforeSend: true, hasKey: true, configured: true, endpointHost: 'x' }
 
@@ -327,11 +337,10 @@ describe('AI 协作复盘', () => {
     const custom: CoachInsights = {
       ...deep,
       groups: [
-        { id: 'prompt', name: '提示词质量', score: 80, triggered: 0, evaluated: 2 },
-        { id: 'hygiene', name: '会话习惯', score: 60, triggered: 1, evaluated: 1 },
-        { id: 'review', name: '代码把关', score: 0, triggered: 0, evaluated: 0 },
-        { id: 'tools', name: '工具与模型', score: 40, triggered: 0, evaluated: 1 },
-        { id: 'context', name: '上下文管理', score: 100, triggered: 0, evaluated: 1 },
+        { id: 'task', name: '任务交代', score: 80, triggered: 0, evaluated: 2 },
+        { id: 'verify', name: '验证闭环', score: 60, triggered: 1, evaluated: 1 },
+        { id: 'rules', name: '规则沉淀', score: 0, triggered: 0, evaluated: 0 },
+        { id: 'session', name: '会话节奏', score: 100, triggered: 0, evaluated: 1 },
       ],
       findings: [
         { ...lazy, id: 'medium', title: '中等触发', severity: 'medium', metric: '短提示 6/10（60%）' },
@@ -341,8 +350,8 @@ describe('AI 协作复盘', () => {
     }
     insights.mockResolvedValue(custom)
     render(<CoachView />)
-    const score = await screen.findByRole('group', { name: '综合分 70 分，五组平均' })
-    expect(score.textContent).toContain('70')
+    const score = await screen.findByRole('group', { name: '综合分 80 分，四组平均' })
+    expect(score.textContent).toContain('80')
     const next = await screen.findByRole('region', { name: '下一步要改' })
     expect(within(next).getByRole('heading', { name: '最高严重' })).toBeTruthy()
     expect(within(next).getByText('压缩 9 次')).toBeTruthy()
@@ -368,7 +377,7 @@ describe('AI 协作复盘', () => {
     request.mockResolvedValue(sample)
     render(<CoachView />)
     const checks: [string, string | RegExp][] = [
-      ['提示词', '长度分布'], ['上下文与成本', '工具失败'], ['节奏', '心流'], ['产出', '语言占比'], ['学习', '练习题'],
+      ['提示词', '长度分布'], ['上下文与成本', '工具失败'], ['节奏', '心流'], ['产出', '语言占比'], ['学习', '从你的真实片段里出题'],
     ]
     for (const [tab, heading] of checks) {
       fireEvent.click(await screen.findByRole('tab', { name: tab }))
@@ -377,5 +386,119 @@ describe('AI 协作复盘', () => {
     fireEvent.click(screen.getByRole('tab', { name: '技能发现' }))
     expect(await screen.findByRole('heading', { name: '还没有可以固定的做法' })).toBeTruthy()
     expect(screen.getByTestId('empty-skills')).toBeTruthy()
+  })
+
+  it('提示词页按任务交代三件事展示，数字与诊断页同源，不再评约束和结构', async () => {
+    const custom: CoachInsights = {
+      ...deep,
+      findings: [
+        { ...lazy, id: 'no-spec-driven-development', title: '很少按方案推进', status: 'triggered', severity: 'medium', metric: '按方案推进 13/63（21%）', source: 'upstream_changed' },
+        { ...lazy, id: 'vague-bug-report', title: '问题只给现象不给判据', status: 'triggered', severity: 'high', metric: '没给判据的问题描述 4/10（40%）', source: 'uncalibrated' },
+        { ...lazy, id: 'lazy-prompting' },
+      ],
+    }
+    request.mockResolvedValue(sample)
+    insights.mockResolvedValue(custom)
+    render(<CoachView />)
+    fireEvent.click(await screen.findByRole('tab', { name: '提示词' }))
+    expect(await screen.findByRole('heading', { name: '任务交代' })).toBeTruthy()
+    // 13/63 planned = 21%; 4/10 vague = 40%, so 60% carry a criterion.
+    expect(screen.getByRole('img', { name: '按方案推进 21%' })).toBeTruthy()
+    expect(screen.getByRole('img', { name: '问题描述带判据 60%' })).toBeTruthy()
+    expect(screen.queryByRole('img', { name: /^约束/ })).toBeNull()
+    expect(screen.queryByRole('img', { name: /^结构/ })).toBeNull()
+  })
+
+  it('诊断页说明分数怎么算，并给每条规则标出门槛来源', async () => {
+    const custom: CoachInsights = {
+      ...deep,
+      findings: [
+        { ...lazy, id: 'repeat-corrections', group: 'rules', title: '同一件事反复纠正', status: 'triggered', severity: 'high', metric: '连续 3 条以上纠正提示的对话 4 个', source: 'official_partial' },
+        { ...lazy, id: 'mcp-tool-bloat', group: 'rules', title: '单个对话用的工具过多', status: 'triggered', severity: 'low', metric: '工具种类超过 40 的对话 3 个', source: 'plugin_own' },
+      ],
+    }
+    request.mockResolvedValue(sample)
+    insights.mockResolvedValue(custom)
+    render(<CoachView />)
+    fireEvent.click(await screen.findByRole('tab', { name: '习惯诊断' }))
+    // Provenance tag appears twice per rule: beside the title, and in the expanded "判定与证据" fold.
+    // The soft (dashed) one marks a number with no real backing.
+    const soft = await screen.findAllByText('插件自定')
+    expect(soft.length).toBe(2)
+    for (const tag of soft) expect(tag.className).toContain('coach-src--soft')
+    for (const tag of screen.getAllByText('官方原则')) expect(tag.className).not.toContain('coach-src--soft')
+    // The "how scores work" fold spells out the penalties and the v2 badge.
+    const fold = screen.getByText('分数怎么算').closest('details')
+    expect(fold).toBeTruthy()
+    expect(fold!.textContent).toContain('严重 −12')
+    expect(fold!.textContent).toContain('习惯清单')
+    expect(fold!.textContent).toContain('标准 v2')
+    // Overview carries the schema badge too.
+    fireEvent.click(screen.getByRole('tab', { name: '概览' }))
+    expect(await screen.findByText('标准 v2')).toBeTruthy()
+  })
+
+  it('学习：按所选题型和题量出题，选择题即时反馈', async () => {
+    request.mockResolvedValue(sample)
+    vi.mocked(coachApi.prepare).mockResolvedValue({ id: 'q1', host: 'x', model: 'm', chars: 10, needsConfirm: false, sections: [
+      { id: 'scene-0', label: '场景 1 · 桌宠 · 第 19 轮', text: 'AI 刚才回复：设置页原型…', removable: true },
+    ] })
+    vi.mocked(coachApi.send).mockResolvedValue({ kind: 'quiz', data: { questions: [
+      { type: 'choice', scene: 1, sceneTitle: '改错了设置页', background: 'AI 打开的是网页原型的设置页。', question: '下一步该发给 AI 什么？',
+        choices: ['不是这个设置页，是桌宠的设置页', '我要桌宠本体的设置页，只改布局，改完截图给我看。', '继续', '重来'], answer: 1, explanation: '说清了对象、范围和验收。' },
+    ] } })
+    render(<CoachView />)
+    fireEvent.click(await screen.findByRole('tab', { name: '学习' }))
+    await screen.findByText('本时段有 1 个可用的片段')
+    fireEvent.click(within(screen.getByRole('group', { name: '题型' })).getByRole('button', { name: '选择题' }))
+    fireEvent.click(within(screen.getByRole('group', { name: '题量' })).getByRole('button', { name: '10 道' }))
+    fireEvent.click(within(screen.getByRole('group', { name: '难度' })).getByRole('button', { name: '进阶' }))
+    fireEvent.click(screen.getByRole('button', { name: '出题' }))
+    await waitFor(() => expect(coachApi.prepare).toHaveBeenCalledWith({ kind: 'quiz', days: 7, project: null, difficulty: 'hard', mode: 'choice', count: 10 }))
+    const option = await screen.findByRole('radio', { name: /我要桌宠本体的设置页/ })
+    fireEvent.click(option)
+    expect(option.getAttribute('aria-checked')).toBe('true')
+    expect(option.className).toContain('is-right')
+    // The verdict is bold and the explanation follows it as a sibling text node.
+    const feedback = (await screen.findByText('答对了。')).closest('.coach-qfb')
+    expect(feedback!.textContent).toContain('说清了对象、范围和验收。')
+  })
+
+  it('学习：填空题写完后提交批改，按要点给分', async () => {
+    request.mockResolvedValue(sample)
+    vi.mocked(coachApi.prepare).mockImplementation(async (task) => {
+      if (task.kind === 'quiz') return { id: 'q2', host: 'x', model: 'm', chars: 10, needsConfirm: false, sections: [{ id: 'scene-0', label: '场景 1', text: 't', removable: true }] }
+      return { id: 'g1', host: 'x', model: 'm', chars: 4, needsConfirm: true, sections: [
+        { id: 'answer-0', label: '第 1 题 · 你来写', text: '用户写的：桌宠的设置页', removable: false },
+      ] }
+    })
+    vi.mocked(coachApi.send).mockImplementation(async (id) => {
+      if (id === 'q2') return { kind: 'quiz', data: { questions: [
+        { type: 'blank', scene: 1, sceneTitle: '改错了设置页', background: 'AI 打开的是网页原型的设置页，你要的是桌宠本体的。', ask: '让 AI 换成桌宠本体的设置页，只改布局。',
+          points: ['点名对象', '限定范围', '给出验收'] },
+      ] } }
+      return { kind: 'grade', data: { results: [{ score: 80, hit: ['点名了对象', '限定了范围'], missed: ['没说怎么算改好'], better: '桌宠本体的设置页只改布局，改完截图给我看。', comment: '方向对了。' }] } }
+    })
+    render(<CoachView />)
+    fireEvent.click(await screen.findByRole('tab', { name: '学习' }))
+    fireEvent.click(within(screen.getByRole('group', { name: '题型' })).getByRole('button', { name: '填空题' }))
+    fireEvent.click(within(screen.getByRole('group', { name: '题量' })).getByRole('button', { name: '3 道' }))
+    fireEvent.click(screen.getByRole('button', { name: '出题' }))
+    const box = await screen.findByRole('textbox', { name: '第 1 题填空' })
+    const submit = screen.getByRole('button', { name: '提交批改' })
+    expect(submit.hasAttribute('disabled')).toBe(true)
+    expect(screen.getByText('参考要点 3 条，提交后对照。')).toBeTruthy()
+    fireEvent.change(box, { target: { value: '桌宠的设置页，只改布局' } })
+    await waitFor(() => expect(submit.hasAttribute('disabled')).toBe(false))
+    fireEvent.click(submit)
+    await waitFor(() => expect(coachApi.prepare).toHaveBeenCalledWith({ kind: 'grade', questions: [
+      { scene: '改错了设置页。AI 打开的是网页原型的设置页，你要的是桌宠本体的。', ask: '让 AI 换成桌宠本体的设置页，只改布局。', answer: '桌宠的设置页，只改布局' },
+    ] }))
+    // Grading goes through the same preview step as every other send.
+    const dialog = await screen.findByRole('dialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '发送', hidden: true }))
+    expect(await screen.findByText('80')).toBeTruthy()
+    expect(await screen.findByText('没说怎么算改好')).toBeTruthy()
+    expect(await screen.findByText('桌宠本体的设置页只改布局，改完截图给我看。')).toBeTruthy()
   })
 })

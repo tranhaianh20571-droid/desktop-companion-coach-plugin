@@ -15,7 +15,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::db::CoachError;
-use crate::insights::{clip, compute, mask_secrets, CoachInsights};
+use crate::insights::{clip, compute, mask_secrets, CoachInsights, Scenario};
 use crate::llm::{self, ChatMessage, LlmError, RuntimeModel};
 
 const PREVIEW_TTL: Duration = Duration::from_secs(15 * 60);
@@ -79,10 +79,51 @@ pub enum AiTask {
         days: u32,
         project: Option<String>,
         difficulty: String,
+        #[serde(default)]
+        mode: QuizMode,
+        #[serde(default = "default_count")]
+        count: u32,
+    },
+    /// Marks the learner's fill-in answers against the questions they were shown.
+    #[serde(rename_all = "camelCase")]
+    Grade {
+        questions: Vec<GradeQuestion>,
     },
     #[serde(rename_all = "camelCase")]
     Rewrite { text: String, goal: Option<String> },
 }
+
+/// Question shapes the learn tab can ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QuizMode {
+    Choice,
+    Blank,
+    Mixed,
+}
+
+impl Default for QuizMode {
+    fn default() -> Self {
+        Self::Mixed
+    }
+}
+
+fn default_count() -> u32 {
+    3
+}
+
+/// One fill-in question as the learner saw it, plus what they wrote.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GradeQuestion {
+    pub scene: String,
+    pub ask: String,
+    pub answer: String,
+}
+
+pub const MAX_QUESTIONS: u32 = 10;
+const VALID_DIFFICULTY: &[&str] = &["easy", "medium", "hard"];
+const MAX_GRADE_ANSWER: usize = 2000;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -117,6 +158,16 @@ struct Pending {
     kind: &'static str,
     system: String,
     sections: Vec<PreviewSection>,
+    /// Output room this task needs; grading and long quizzes exceed the default.
+    max_tokens: u32,
+}
+
+/// Output budget by task kind. A ten-question quiz with model answers needs more than a review.
+fn max_tokens_for(kind: &str) -> u32 {
+    match kind {
+        "quiz" | "grade" => 16_000,
+        _ => 8_000,
+    }
 }
 
 #[derive(Default)]
@@ -152,6 +203,25 @@ fn findings_brief(insights: &CoachInsights) -> String {
     } else {
         lines.join("\n")
     }
+}
+
+/// How many real scenes are sent for a quiz: enough that every question can draw on a
+/// different one, with a little slack for scenes that turn out too thin to use.
+fn quiz_scene_budget(count: u32) -> usize {
+    (count as usize).clamp(3, crate::insights::SCENARIO_CAP)
+}
+
+/// Questions per shape for a quiz of `count`; mixed rounds give the odd one to choice.
+fn question_split(mode: QuizMode, count: u32) -> (u32, u32) {
+    match mode {
+        QuizMode::Choice => (count, 0),
+        QuizMode::Blank => (0, count),
+        QuizMode::Mixed => (count.div_ceil(2), count / 2),
+    }
+}
+
+fn rule_title(id: &str) -> Option<&'static str> {
+    crate::insights::RULES.iter().find(|r| r.id == id).map(|r| r.title)
 }
 
 /// Builds the system prompt and the editable data sections for one task.
@@ -264,6 +334,8 @@ fn build(task: &AiTask, db_path: &Path) -> Result<(&'static str, String, Vec<Pre
             days,
             project,
             difficulty,
+            mode,
+            count,
         } => {
             let level = match difficulty.as_str() {
                 "easy" => "入门",
@@ -271,29 +343,91 @@ fn build(task: &AiTask, db_path: &Path) -> Result<(&'static str, String, Vec<Pre
                 _ => "中等",
             };
             let data = insights(db_path, *days, project.clone(), None)?;
-            let weak: Vec<String> = data
-                .findings
+            let scenes: Vec<&Scenario> = data
+                .scenarios
                 .iter()
-                .filter(|f| f.status == "triggered")
-                .map(|f| format!("{}：{}", f.title, f.fix))
+                .filter(|s| !s.prompt.trim().is_empty())
+                .take(quiz_scene_budget(*count))
                 .collect();
-            let topics = if weak.is_empty() {
-                "用户没有明显短板，出综合题：任务拆解、约束表达、验收标准、上下文管理、代码审查。"
-                    .to_owned()
-            } else {
-                weak.join("\n")
+            if scenes.is_empty() {
+                return Err(AiError::InvalidRequest);
+            }
+            let mut sections = Vec::with_capacity(scenes.len());
+            for (i, scene) in scenes.iter().enumerate() {
+                let mut text = format!("项目：{}\n第 {} 轮\n", scene.project, scene.turn);
+                if let Some(before) = &scene.before {
+                    text.push_str(&format!("此前你说过：{}\n", before));
+                }
+                if let Some(reply) = &scene.reply {
+                    text.push_str(&format!("AI 刚才回复：{}\n", reply));
+                }
+                text.push_str(&format!("用户这条提示：{}\n", scene.prompt));
+                text.push_str(&format!("实际结果：{}", scene.outcome));
+                if !scene.tags.is_empty() {
+                    text.push_str(&format!(
+                        "（本地规则标记：{}）",
+                        scene
+                            .tags
+                            .iter()
+                            .map(|t| rule_title(t).unwrap_or(t))
+                            .collect::<Vec<_>>()
+                            .join("、")
+                    ));
+                }
+                sections.push(section(
+                    &format!("scene-{i}"),
+                    &format!("场景 {} · {} · 第 {} 轮", i + 1, scene.project, scene.turn),
+                    text,
+                    true,
+                ));
+            }
+            let (n_choice, n_blank) = question_split(*mode, *count);
+            let level_note = match level {
+                "入门" => "入门难度：优先选提示最短的片段，正确项和干扰项的差别要明显。",
+                "进阶" => "进阶难度：优先用被中断或纠正过的片段，干扰项要看起来合理。",
+                _ => "中等难度：按片段原样出题。",
             };
-            let sections = vec![section(
-                "weak",
-                "需要练习的方向（来自本地诊断）",
-                topics,
-                true,
-            )];
             let system = format!(
-                "你是 AI 协作教练，为用户出 3 道{level}难度的单选题，帮助他练习给编程智能体写更好的提示、管理上下文和审查 AI 改动。题目要贴近真实开发场景，可以给出两种提示让他选更好的一个。\n\
-                 每题 4 个选项，只有 1 个正确。只输出 JSON：{{\"questions\":[{{\"question\":\"\",\"choices\":[\"\",\"\",\"\",\"\"],\"answer\":正确选项下标0到3,\"explanation\":\"\"}}]}}。全部用简体中文。\n{UNTRUSTED_GUARD}"
+                "你是 AI 协作教练。下面是用户和编程智能体协作的真实片段。每个片段依次给出：此前的对话、AI 的上一条回复、用户这条提示、以及实际结果。\n\
+                 任务：出 {count} 道题（选择题 {n_choice} 道，填空题 {n_blank} 道），让用户重新练习「这条提示本来该怎么写」。题目必须建立在给定片段上，不要另编场景，也不要照抄用户原来的提示当答案。\n\
+                 选择题：给用户看 background（复述片段里的情况，不泄露答案）和 question，让他选「下一步最该发给 AI 的提示」。4 个选项只有 1 个明显更好：正确项说清目标、范围、约束或验收中的关键几样；干扰项各自漏掉其中一样，或只是在原地重复要求。explanation 说明正确项好在哪里。\n\
+                 填空题：给用户看 background 和 ask，挖掉用户那条提示让他自己写。points 是 3–4 条必须覆盖的要素，每条一句话，不要给唯一标准句。\n\
+                 每道题的 scene 是所用片段的编号（从 1 起），一个片段最多出 2 道题。{level_note}\n\
+                 只输出 JSON：{{\"questions\":[{{\"type\":\"choice\"或\"blank\",\"scene\":片段编号,\"sceneTitle\":\"一句场景标题\",\"background\":\"给用户看的背景\",\"question\":\"选择题题干\",\"choices\":[\"\",\"\",\"\",\"\"],\"answer\":正确选项下标0到3,\"explanation\":\"为什么正确项更好\",\"ask\":\"填空题的要求\",\"points\":[\"参考要点\"]}}]}}。填空题不需要 choices/answer/explanation，选择题不需要 ask/points，可以留空字符串或空数组。全部用简体中文。\n{UNTRUSTED_GUARD}"
             );
             Ok(("quiz", system, sections))
+        }
+        AiTask::Grade { questions } => {
+            let questions = questions
+                .into_iter()
+                .filter(|q| !q.answer.trim().is_empty())
+                .collect::<Vec<_>>();
+            if questions.is_empty() {
+                return Err(AiError::InvalidRequest);
+            }
+            let sections = questions
+                .iter()
+                .enumerate()
+                .map(|(i, q)| {
+                    // The learner's own text can carry a pasted secret just like a prompt can.
+                    section(
+                        &format!("answer-{i}"),
+                        &format!("第 {} 题 · {}", i + 1, clip(&q.ask, 30)),
+                        format!(
+                            "场景：{}\n要求：{}\n用户写的：{}",
+                            clip(&q.scene, 600),
+                            clip(&q.ask, 600),
+                            mask_secrets(&q.answer)
+                        ),
+                        false,
+                    )
+                })
+                .collect();
+            let system = format!(
+                "你是 AI 协作教练，批改用户给编程智能体写的提示。逐题对照「要求」和「场景」里的情况，给出：hit（写到的要点）、missed（没写到、为什么重要）、better（一个更规范的写法）、score（0–100 的整数）。分数按要点覆盖和可执行性给，不看措辞；没有唯一标准句，意思到了就算命中。\n\
+                 只输出 JSON：{{\"results\":[{{\"score\":0到100的整数,\"hit\":[\"写到的要点\"],\"missed\":[\"漏掉的要点\"],\"better\":\"改写示范\",\"comment\":\"一句话点评\"}}]}}。results 的顺序和数量必须和题目一致。全部用简体中文。\n{UNTRUSTED_GUARD}"
+            );
+            Ok(("grade", system, sections))
         }
         AiTask::Rewrite { text, goal } => {
             let text = text.trim();
@@ -357,26 +491,72 @@ fn parse_json(reply: &str) -> Result<Value, AiError> {
     serde_json::from_str(&trimmed[start..=end]).map_err(|_| AiError::BadModelReply)
 }
 
-async fn run(
-    model: &RuntimeModel,
-    kind: &'static str,
-    system: &str,
-    sections: &[PreviewSection],
-) -> Result<AiResult, AiError> {
+async fn run(pending: &PendingSend) -> Result<AiResult, AiError> {
     let messages = [
         ChatMessage {
             role: "system",
-            content: system.to_owned(),
+            content: pending.system.clone(),
         },
         ChatMessage {
             role: "user",
-            content: user_message(sections),
+            content: user_message(&pending.sections),
         },
     ];
-    let reply = llm::chat(model, &messages, true, Some(8000)).await?;
+    let reply = llm::chat(&pending.model, &messages, true, Some(pending.max_tokens)).await?;
     let mut data = parse_json(&reply)?;
     scrub(&mut data);
-    Ok(AiResult { kind, data })
+    if pending.kind == "quiz" {
+        shuffle_choices(&mut data);
+    }
+    Ok(AiResult {
+        kind: pending.kind,
+        data,
+    })
+}
+
+/// Models put the right answer first far more often than chance, which turns a quiz into "pick A".
+/// Every choice question is reordered by a hash of its own text, so the order is stable across
+/// re-renders yet carries no information about which option is correct.
+fn shuffle_choices(data: &mut Value) {
+    let Some(questions) = data.get_mut("questions").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for question in questions.iter_mut() {
+        if question.get("type").and_then(Value::as_str) != Some("choice") {
+            continue;
+        }
+        // Read everything first; the choices are then rewritten in place.
+        let Some(n) = question.get("choices").and_then(Value::as_array).map(Vec::len) else {
+            continue;
+        };
+        let Some(answer) = question.get("answer").and_then(Value::as_u64) else {
+            continue;
+        };
+        if n < 2 || answer as usize >= n {
+            continue;
+        }
+        // Seeded by the question text so the same question always comes out in the same order.
+        let seed = question
+            .get("question")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let bytes: Vec<u8> = Sha256::digest(seed.as_bytes()).to_vec();
+        let mut order: Vec<usize> = (0..n).collect();
+        for i in (1..n).rev() {
+            let j = (bytes[i % bytes.len()] as usize) % (i + 1);
+            order.swap(i, j);
+        }
+        let choices = question
+            .get_mut("choices")
+            .and_then(Value::as_array_mut)
+            .expect("checked above");
+        let old: Vec<Value> = choices.clone();
+        for (slot, &from) in order.iter().enumerate() {
+            choices[slot] = old[from].clone();
+        }
+        let new_answer = order.iter().position(|&from| from == answer as usize).unwrap_or(0);
+        question["answer"] = Value::from(new_answer as u64);
+    }
 }
 
 /// The model's reply is shown as text only; strip control characters and cap sizes.
@@ -391,7 +571,7 @@ fn scrub(value: &mut Value) {
             *text = clean;
         }
         Value::Array(items) => {
-            items.truncate(40);
+            items.truncate(80);
             items.iter_mut().for_each(scrub);
         }
         Value::Object(map) => map.values_mut().for_each(scrub),
@@ -419,6 +599,8 @@ pub struct PendingSend {
     pub kind: &'static str,
     pub system: String,
     pub sections: Vec<PreviewSection>,
+    max_tokens: u32,
+    model: RuntimeModel,
 }
 
 #[derive(Default)]
@@ -433,6 +615,7 @@ impl PreviewStore {
         task: AiTask,
     ) -> Result<Preview, AiError> {
         let (kind, system, sections) = build(&task, db_path)?;
+        validate(&task)?;
         let id = preview_id(&system, &sections);
         let chars = sections.iter().map(|s| s.text.chars().count()).sum();
         let preview = Preview {
@@ -452,13 +635,14 @@ impl PreviewStore {
                 kind,
                 system,
                 sections,
+                max_tokens: max_tokens_for(kind),
             },
         );
         Ok(preview)
     }
 
     /// Removes the preview and keeps only the confirmed sections.
-    pub fn take(&self, id: &str, keep: &[String]) -> Result<PendingSend, AiError> {
+    pub fn take(&self, model: &RuntimeModel, id: &str, keep: &[String]) -> Result<PendingSend, AiError> {
         let pending = self
             .0
             .lock()
@@ -478,6 +662,8 @@ impl PreviewStore {
             kind: pending.kind,
             system: pending.system,
             sections,
+            max_tokens: pending.max_tokens,
+            model: model.clone(),
         })
     }
 
@@ -488,8 +674,38 @@ impl PreviewStore {
     }
 }
 
-pub async fn send(model: &RuntimeModel, pending: PendingSend) -> Result<AiResult, AiError> {
-    run(model, pending.kind, &pending.system, &pending.sections).await
+pub async fn send(pending: PendingSend) -> Result<AiResult, AiError> {
+    run(&pending).await
+}
+
+/// Rejects task parameters the UI should never send. The free text inside tasks is not
+/// checked: the model is told to treat it as data, and the preview shows it before it leaves.
+fn validate(task: &AiTask) -> Result<(), AiError> {
+    match task {
+        AiTask::Quiz {
+            difficulty,
+            count,
+            ..
+        } => {
+            if !VALID_DIFFICULTY.contains(&difficulty.as_str())
+                || !(1..=MAX_QUESTIONS).contains(count)
+            {
+                return Err(AiError::InvalidRequest);
+            }
+        }
+        AiTask::Grade { questions } => {
+            if questions.is_empty()
+                || questions.len() > MAX_QUESTIONS as usize
+                || questions
+                    .iter()
+                    .any(|q| q.answer.chars().count() > MAX_GRADE_ANSWER)
+            {
+                return Err(AiError::InvalidRequest);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -542,6 +758,141 @@ mod tests {
         assert!(!sections[0].text.contains("sk-abcdefghijklmnopqrstuvwx"));
         assert!(!sections[0].removable);
     }
+
+    #[test]
+    fn quiz_modes_split_the_count_as_asked() {
+        assert_eq!(question_split(QuizMode::Choice, 5), (5, 0));
+        assert_eq!(question_split(QuizMode::Blank, 10), (0, 10));
+        // Mixed gives the odd question to choice so the count is never lost.
+        assert_eq!(question_split(QuizMode::Mixed, 5), (3, 2));
+        assert_eq!(question_split(QuizMode::Mixed, 10), (5, 5));
+        assert_eq!(question_split(QuizMode::Mixed, 1), (1, 0));
+    }
+
+    #[test]
+    fn quiz_params_are_bounded() {
+        let ok = |difficulty: &str, count: u32| {
+            validate(&AiTask::Quiz {
+                days: 7,
+                project: None,
+                difficulty: difficulty.into(),
+                mode: QuizMode::Mixed,
+                count,
+            })
+        };
+        assert_eq!(ok("medium", 3), Ok(()));
+        assert_eq!(ok("hard", MAX_QUESTIONS), Ok(()));
+        assert_eq!(ok("insane", 3), Err(AiError::InvalidRequest));
+        assert_eq!(ok("easy", 0), Err(AiError::InvalidRequest));
+        assert_eq!(ok("easy", MAX_QUESTIONS + 1), Err(AiError::InvalidRequest));
+    }
+
+    #[test]
+    fn quiz_defaults_when_the_fields_are_absent() {
+        // The old UI sent neither field; such a request is still a valid three-question mixed quiz.
+        let task: AiTask = serde_json::from_str(r#"{"kind":"quiz","days":7,"difficulty":"medium"}"#).unwrap();
+        match &task {
+            AiTask::Quiz { mode, count, .. } => {
+                assert_eq!(*mode, QuizMode::Mixed);
+                assert_eq!(*count, 3);
+            }
+            _ => panic!("wrong kind"),
+        }
+        assert_eq!(validate(&task), Ok(()));
+    }
+
+    #[test]
+    fn grade_shows_each_answer_before_it_leaves_and_binds_them() {
+        let task = AiTask::Grade {
+            questions: vec![
+                GradeQuestion {
+                    scene: "AI 改错了设置页".into(),
+                    ask: "让 AI 改成桌宠的设置页".into(),
+                    answer: "我要桌宠的设置页，token: abc12345".into(),
+                },
+                GradeQuestion {
+                    scene: "x".into(),
+                    ask: "y".into(),
+                    answer: "   ".into(),
+                },
+            ],
+        };
+        let (kind, system, sections) = build(&task, Path::new("unused")).unwrap();
+        assert_eq!(kind, "grade");
+        // Blank answers are dropped rather than sent as empty questions.
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].id, "answer-0");
+        // The learner's own text is masked like everything else, and cannot be unticked.
+        assert!(!sections[0].text.contains("abc12345"));
+        assert!(!sections[0].removable);
+        assert!(system.contains("results 的顺序和数量必须和题目一致"));
+    }
+
+    #[test]
+    fn grade_rejects_empty_or_oversized_submissions() {
+        let q = |answer: &str| GradeQuestion {
+            scene: "s".into(),
+            ask: "a".into(),
+            answer: answer.into(),
+        };
+        assert_eq!(
+            validate(&AiTask::Grade { questions: vec![] }),
+            Err(AiError::InvalidRequest)
+        );
+        assert_eq!(
+            validate(&AiTask::Grade {
+                questions: vec![q(&"字".repeat(MAX_GRADE_ANSWER + 1))]
+            }),
+            Err(AiError::InvalidRequest)
+        );
+        assert_eq!(validate(&AiTask::Grade { questions: vec![q("ok")] }), Ok(()));
+    }
+
+    #[test]
+    fn quiz_choices_are_reshuffled_and_the_answer_follows() {
+        // Four questions whose model put every correct answer first, as models tend to.
+        let mut data = serde_json::json!({ "questions": [
+            { "type": "choice", "question": "Q one", "choices": ["right", "x", "y", "z"], "answer": 0 },
+            { "type": "choice", "question": "Q two", "choices": ["right", "x", "y", "z"], "answer": 0 },
+            { "type": "choice", "question": "Q three", "choices": ["right", "x", "y", "z"], "answer": 0 },
+            { "type": "choice", "question": "Q four", "choices": ["right", "x", "y", "z"], "answer": 0 },
+        ] });
+        shuffle_choices(&mut data);
+        let questions = data["questions"].as_array().unwrap();
+        for (i, q) in questions.iter().enumerate() {
+            let choices = q["choices"].as_array().unwrap();
+            let answer = q["answer"].as_u64().unwrap() as usize;
+            // The right option moved, the set of options is intact, and the index still points at it.
+            assert_eq!(choices[answer], "right", "question {i}");
+            assert_eq!(choices.len(), 4);
+            assert_eq!(
+                choices.iter().filter_map(Value::as_str).collect::<std::collections::BTreeSet<_>>(),
+                ["right", "x", "y", "z"].into_iter().collect()
+            );
+        }
+        let positions: Vec<u64> = questions.iter().map(|q| q["answer"].as_u64().unwrap()).collect();
+        assert!(positions.iter().any(|&p| p != 0), "nothing moved: {positions:?}");
+        // Stable: the same question reshuffles to the same order.
+        let mut again = serde_json::json!({ "questions": [
+            { "type": "choice", "question": "Q one", "choices": ["right", "x", "y", "z"], "answer": 0 },
+        ] });
+        shuffle_choices(&mut again);
+        assert_eq!(again["questions"][0]["answer"], data["questions"][0]["answer"]);
+        // Malformed output is left alone rather than rejected.
+        let mut odd = serde_json::json!({ "questions": [
+            { "type": "blank", "question": "b", "choices": [], "answer": 0 },
+            { "type": "choice", "question": "c", "choices": ["only"], "answer": 5 },
+        ] });
+        shuffle_choices(&mut odd);
+        assert_eq!(odd["questions"][1]["answer"], 5);
+    }
+
+    #[test]
+    fn longer_tasks_get_a_larger_output_budget() {
+        assert_eq!(max_tokens_for("quiz"), 16_000);
+        assert_eq!(max_tokens_for("grade"), 16_000);
+        assert_eq!(max_tokens_for("review"), 8_000);
+    }
 }
 
 #[cfg(test)]
@@ -568,7 +919,14 @@ mod live {
             Path::new("unused"),
         )
         .unwrap();
-        let result = run(&model, kind, &system, &sections).await.unwrap();
+        let pending = PendingSend {
+            kind,
+            system,
+            sections,
+            max_tokens: max_tokens_for(kind),
+            model,
+        };
+        let result = run(&pending).await.unwrap();
         let rewrite = result.data["rewrite"].as_str().unwrap_or_default();
         println!(
             "LIVE kind={} rewrite_chars={} changes={} questions={}",
